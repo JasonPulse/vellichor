@@ -85,24 +85,38 @@ public sealed class MapConnection : ISession
         // socket-error trace) — the root of the 0x032 reception gap. (Was left behind when RecvLoop hardened.)
         var buf = new byte[65536];
         ushort seq = 0;
+        int sockErrs = 0;
         State.InZone = false;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeoutMs && !State.InZone)
         {
             seq++;
             var login = BuildLogin0x0A(seq);
-            _udp.Send(login);                                            // first creates session; later one flushes
-            if (Dbg && seq <= 6) Log.Info($"    [zonein] sent 0x00A seq {seq} to {_mapServer}");
             try
             {
+                // The send belongs inside the retry, not ahead of it. One transient send failure used to
+                // abort the whole enter-world even though this loop exists to retry: on a route that flaps
+                // (a Tailscale-advertised subnet, in the case that found this) macOS returns
+                // NetworkUnreachable on a single datagram and is fine on the next one a moment later.
+                _udp.Send(login);                                        // first creates session; later one flushes
+                if (Dbg && seq <= 6) Log.Info($"    [zonein] sent 0x00A seq {seq} to {_mapServer}");
                 int n = _udp.Receive(buf);                               // inline receive between sends
                 // NEVER swallow a handshake-window dispatch failure (was Dbg-gated): this window is the zone-in
                 // burst — exactly where event starts (0x032) ride — and a silent drop reads as "the server never
                 // sent it" (the recv-gap ghost that strands chars in status=4 with no parsed id).
                 if (n > PH + 16) { try { HandleInbound(buf[..n]); } catch (Exception ex) { Log.Always($"[zonein-dispatch-err] {n}B datagram DROPPED mid-dispatch: {ex.Message} (possible lost event burst)"); } }
             }
-            catch (SocketException sx) { if (sx.SocketErrorCode != SocketError.TimedOut) Log.Always($"[zonein-sockerr] {sx.SocketErrorCode} — handshake datagram DROPPED (a lost event burst reads as a reception gap)"); }
+            catch (SocketException sx)
+            {
+                if (sx.SocketErrorCode != SocketError.TimedOut)
+                {
+                    sockErrs++;
+                    Log.Always($"[zonein-sockerr] {sx.SocketErrorCode} — handshake datagram DROPPED (a lost event burst reads as a reception gap)");
+                }
+            }
         }
+        if (!State.InZone && sockErrs > 0)
+            Log.Always($"[zonein] gave up after {seq} attempts with {sockErrs} socket error(s). The route to {_mapServer} is failing, not the handshake");
         _clientId = (ushort)(seq + 1);
         if (State.InZone) { _everZoned = true; Enqueue(BuildGameOk()); }
         return State.InZone;
@@ -289,7 +303,15 @@ public sealed class MapConnection : ISession
             // 0x0B GP_SERV_COMMAND_LOGOUT: LogoutState@body0 == 2 (ZONECHANGE) -> re-zone after this packet.
             if (id == 0x00B && off + 5 <= dec.Length && dec[off + 4] == 2) _pendingZoneChange = true;
             ids.Add($"@{off}:0x{id:x3}.{words}w");
-            PacketParsers.Dispatch(id, dec.AsSpan(off, len), State);
+            // Addon incoming-packet hooks: observe / rewrite / block before the client parses it.
+            if (PacketHooks.HasIncoming)
+            {
+                var bytes = dec.AsSpan(off, len).ToArray();
+                var outp = PacketHooks.RunIncoming(id, bytes);
+                if (outp is null) { off += len; continue; }        // blocked: skip parsing
+                PacketParsers.Dispatch(id, outp.AsSpan(0, System.Math.Min(outp.Length, len)), State);
+            }
+            else PacketParsers.Dispatch(id, dec.AsSpan(off, len), State);
             off += len;
         }
         if (Dbg && ids.Count > 0) Log.Info($"      [in sid={sid} {dec.Length}B] {string.Join(",", ids)}");
@@ -314,6 +336,14 @@ public sealed class MapConnection : ISession
 
     public void Enqueue(byte[] subPacket)
     {
+        // Addon outgoing-packet hooks: observe / rewrite / block before the packet is queued for sending.
+        if (PacketHooks.HasOutgoing && subPacket.Length >= 2)
+        {
+            var (id, _) = SubPacket.Parse(BinaryPrimitives.ReadUInt16LittleEndian(subPacket.AsSpan(0)));
+            var outp = PacketHooks.RunOutgoing(id, subPacket);
+            if (outp is null) return; // blocked: never queued
+            subPacket = outp;
+        }
         lock (_sendLock) _outQueue.Add(subPacket);
     }
 

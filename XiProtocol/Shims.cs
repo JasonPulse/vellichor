@@ -13,7 +13,10 @@ namespace XiHeadless;
 /// </summary>
 public static class Log
 {
-    public static bool Verbose = false;
+    // Wired to the same XI_DEBUG=1 switch the net layer gates its own Dbg diagnostics on. Left as a
+    // hardcoded false, every Log.Info in Net/Game wrote to nowhere, including the receive loop's
+    // swallowed-exception report, which is the one line that explains an empty entity table.
+    public static bool Verbose = System.Environment.GetEnvironmentVariable("XI_DEBUG") == "1";
     public static void Info(string msg) { if (Verbose) System.Console.WriteLine(msg); }
     public static void Always(string msg) => System.Console.WriteLine(msg);
     public static void Warn(string msg) => System.Console.WriteLine("WARN: " + msg);

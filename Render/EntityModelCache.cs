@@ -50,7 +50,12 @@ public sealed class EntityModelCache
             var recipe = _resolver.PcRecipe(look);
             if (recipe is { } r)
             {
-                string key = "p:" + r.skeleton + "|" + string.Join(',', r.parts);
+                // The race skeleton carries locomotion, emotes and weaponskill motions but no attack swing.
+                // Merging a battle-stance DAT adds at00/at01 (and friends) plus the btl0 combat stance, which
+                // is what makes a melee round visible.
+                // Main hand id 0 means bare hands, which uses the five-swing hand-to-hand motion set.
+                var battle = _resolver.BattleAnimPaths(look.Race, unarmed: look.Main == 0);
+                string key = "p:" + r.skeleton + "|" + string.Join(',', r.parts) + "|" + string.Join(',', battle);
                 if (_cache.TryGetValue(key, out var pc)) return pc;
                 CharacterModel? model = null;
                 try
@@ -58,7 +63,9 @@ public sealed class EntityModelCache
                     var skelBytes = File.ReadAllBytes(r.skeleton);
                     var partBytes = new List<byte[]>(r.parts.Count);
                     foreach (var p in r.parts) partBytes.Add(File.ReadAllBytes(p));
-                    model = CharacterModel.DecodeAssembled(skelBytes, partBytes);
+                    var clipBytes = new List<byte[]>(battle.Count);
+                    foreach (var b in battle) { try { clipBytes.Add(File.ReadAllBytes(b)); } catch { } }
+                    model = CharacterModel.DecodeAssembled(skelBytes, partBytes, clipBytes, r.forceBones, r.forceOffsets);
                 }
                 catch { }
                 _cache[key] = model;

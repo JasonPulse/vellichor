@@ -49,7 +49,11 @@ public sealed class CharacterModel
     /// Assemble a PC / humanoid-NPC model: a race SKELETON DAT (0x29 + base 0x2b anims, no mesh) plus one
     /// or more PART DATs (equipment/face; 0x2a mesh only) whose meshes bind to the shared race skeleton.
     /// Extra animation clips (walk/run from separate race anim DATs) can be merged via <paramref name="clipDats"/>.
-    public static CharacterModel? DecodeAssembled(byte[] skeletonDat, IReadOnlyList<byte[]> partDats, IReadOnlyList<byte[]>? clipDats = null)
+    /// <param name="forceBones">optional, parallel to <paramref name="partDats"/>: if entry &gt;= 0, ALL of that
+    /// part's vertices bind to that single bone (used to hang rigid weapon meshes off the hand grip bone).</param>
+    public static CharacterModel? DecodeAssembled(byte[] skeletonDat, IReadOnlyList<byte[]> partDats,
+        IReadOnlyList<byte[]>? clipDats = null, IReadOnlyList<int>? forceBones = null,
+        IReadOnlyList<System.Numerics.Matrix4x4>? forceOffsets = null)
     {
         ModelDecoder.Skeleton? sk = null;
         var clips = new Dictionary<string, byte[]>();
@@ -70,7 +74,9 @@ public sealed class CharacterModel
         for (int pi = 0; pi < partDats.Count; pi++)
         {
             int before = meshes.Count, tris = 0;
-            try { var pm = ModelDecoder.DecodeMeshesWithSkeleton(partDats[pi], sk); meshes.AddRange(pm); foreach (var m in pm) tris += m.TriangleCount; }
+            int forceBone = forceBones is not null && pi < forceBones.Count ? forceBones[pi] : -1;
+            System.Numerics.Matrix4x4? forceOffset = forceOffsets is not null && pi < forceOffsets.Count ? forceOffsets[pi] : null;
+            try { var pm = ModelDecoder.DecodeMeshesWithSkeleton(partDats[pi], sk, forceBone, forceOffset); meshes.AddRange(pm); foreach (var m in pm) tris += m.TriangleCount; }
             catch (Exception e) { diag.Append($"\n  part{pi}: EXCEPTION {e.GetType().Name} ({ModelDecoder.MeshDiag.Trim()})"); continue; }
             diag.Append($"\n  part{pi}: {meshes.Count - before} mesh(es), {tris} tris  [{ModelDecoder.MeshDiag.Trim()}]");
         }
@@ -207,6 +213,19 @@ public sealed class CharacterModel
             foreach (var name in _clipPayloads.Keys)
                 if (name.StartsWith(pre, StringComparison.OrdinalIgnoreCase)) return name;
         return null;
+    }
+
+    /// The lower ("...0") and upper ("...1") halves of the motion a clip belongs to (either may be null).
+    /// FFXI splits every motion into a lower-body clip (legs+spine, name ends in '0') and an upper-body clip
+    /// (arms+torso, ends in '1') that play SIMULTANEOUSLY; pass the base to <see cref="AnimationDriver.Setup"/>
+    /// and the upper to <see cref="AnimationDriver.SetOverlay"/> to animate the whole body. A locomotion clip
+    /// like "wlk0" has no "wlk1" sibling → upper is null (arms rest, which reads naturally for walking).
+    public (string? lower, string? upper) MotionHalves(string clip)
+    {
+        if (string.IsNullOrEmpty(clip)) return (null, null);
+        string stem = clip[..^1];
+        string lo = stem + "0", up = stem + "1";
+        return (_clipPayloads.ContainsKey(lo) ? lo : null, _clipPayloads.ContainsKey(up) ? up : null);
     }
 
     /// Skeleton-independent driver tracks for a clip (decoded + cached). Returns (tracks, numFrames, fps)

@@ -123,6 +123,8 @@ public partial class ClientUi : CanvasLayer
         _enteringName = ch.Name;
         _busy = true; _enterDone = false;
         _enterBtn.Disabled = true; _backBtn.Disabled = true;
+        // Hand the bridge everything a reconnect needs, so a dropped link recovers without asking again.
+        _bridge.RememberSession(_server.Text.Trim(), _clientVer, _account.Text.Trim(), _password.Text, ch);
         _ = Task.Run(async () => { _enterOk = await _bridge.EnterWorldAsync(ch); _enterDone = true; });
     }
 

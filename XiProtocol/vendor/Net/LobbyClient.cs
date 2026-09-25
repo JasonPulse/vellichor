@@ -313,7 +313,8 @@ public sealed class XiClient(string host, string clientVer)
     public bool SelectExisting() => TrySelectBest(FetchCharList());
 
     /// One character slot on the account (for a UI char-select). Id 0 = empty slot.
-    public readonly record struct CharSlot(uint Id, string Name);
+    public readonly record struct CharSlot(uint Id, string Name, byte MainJob = 0, byte SubJob = 0,
+                                          byte MainLevel = 0, ushort Zone = 0);
 
     /// The account's EXISTING characters (named slots only — no create). Same parse as
     /// <see cref="TrySelectBest"/>; lets a UI list them instead of auto-picking the highest id.
@@ -329,7 +330,20 @@ public sealed class XiClient(string host, string clientVer)
             if (cid == 0) continue;
             string nm = Encoding.ASCII.GetString(view, b + 8, 16).Split('\0')[0].Trim();
             if (nm.Length == 0) continue; // unnamed/junk slot
-            list.Add(new CharSlot(cid, nm));
+            // The slot carries the character's job and level too, which is what tells a geared character
+            // apart from a fresh one without logging in as each in turn (and eating a session-clear wait per
+            // wrong guess). Layout derived from the server's lpkt_chr_info_sub2 anchored on the name being
+            // at +8: world_name[16] at +24, then TC_OPERATION_MAKE at +40, whose mjob_no is at +2,
+            // sjob_no +3, zone_no +28 and mjob_level +29.
+            byte mjob = 0, sjob = 0, mlvl = 0; ushort zone = 0;
+            if (b + 70 <= view.Length)
+            {
+                mjob = view[b + 42];
+                sjob = view[b + 43];
+                zone = view[b + 68];
+                mlvl = view[b + 69];
+            }
+            list.Add(new CharSlot(cid, nm, mjob, sjob, mlvl, zone));
         }
         return list;
     }

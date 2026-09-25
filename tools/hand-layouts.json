@@ -1,0 +1,54 @@
+{
+  "_why": "Layouts for the packets the server builds field by field instead of declaring a struct, so the audit tools can check them too. These are the four that matter most (entity updates, char status) plus a few the tools skip for having one field. Each was read out of the server's own builder: entity_update.cpp, char_update.cpp, char_status.cpp. 'region' marks a span whose interior is legitimately addressable (a table, a name, a union), so an offset inside it is fine.",
+  "0x00e": {
+    "_source": "src/map/packets/entity_update.cpp ref<> writes",
+    "f": [
+      ["UniqueNo", 4, 4], ["ActIndex", 8, 2], ["SendFlg", 10, 1], ["dir", 11, 1],
+      ["x", 12, 4], ["y", 16, 4], ["z", 20, 4], ["Flags0", 24, 4],
+      ["Speed", 28, 1], ["SpeedBase", 29, 1], ["Hpp", 30, 1], ["animation", 31, 1],
+      ["server_status", 32, 1], ["m_flags", 33, 4], ["aliveFlag", 37, 1],
+      ["name_prefix", 39, 1], ["entityFlags", 40, 1], ["allegiance", 41, 1],
+      ["animationsub", 42, 1], ["namevis", 43, 1], ["claimTarget", 44, 4]
+    ],
+    "regions": [["Data", 48, 88]]
+  },
+  "0x00d": {
+    "_source": "src/map/packets/char_update.cpp GP_SERV_CHAR_PC",
+    "f": [
+      ["UniqueNo", 4, 4], ["ActIndex", 8, 2], ["SendFlg", 10, 1], ["dir", 11, 1],
+      ["x", 12, 4], ["y", 16, 4], ["z", 20, 4], ["Flags0", 24, 4],
+      ["Speed", 28, 1], ["SpeedBase", 29, 1], ["Hpp", 30, 1], ["server_status", 31, 1],
+      ["Flags1", 32, 4], ["Flags2", 36, 4], ["Flags3", 40, 4], ["BtTargetID", 44, 4],
+      ["CostumeId", 48, 2], ["BallistaInfo", 50, 1], ["Flags4", 51, 1],
+      ["PetActIndex", 60, 2], ["MonstrosityFlags", 62, 2],
+      ["MonstrosityNameId1", 64, 1], ["MonstrosityNameId2", 65, 1],
+      ["Flags5", 66, 1], ["ModelHitboxSize", 67, 1], ["Flags6", 68, 4]
+    ],
+    "regions": [["CustomProperties", 52, 60], ["GrapIDTbl", 72, 90], ["name", 90, 106]]
+  },
+  "0x037": {
+    "_source": "src/map/packets/char_status.cpp GP_SERV_SERVERSTATUS",
+    "f": [
+      ["UniqueNo", 36, 4], ["Flags0", 40, 4], ["Flags1", 44, 4],
+      ["server_status", 48, 1], ["r", 49, 1], ["g", 50, 1], ["b", 51, 1],
+      ["Flags2", 52, 4], ["Flags3", 56, 4], ["dead_counter1", 60, 4], ["dead_counter2", 64, 4],
+      ["costume_id", 68, 2], ["warp_target_index", 70, 2], ["fellow_target_index", 72, 2],
+      ["fishing_timer", 74, 1], ["padding", 75, 1], ["BufStatusBits", 76, 8],
+      ["monstrosity_info", 84, 2], ["monstrosity_name_id1", 86, 1], ["monstrosity_name_id2", 87, 1],
+      ["Flags4", 88, 1], ["model_hitbox_size", 89, 1], ["Flags5", 90, 1], ["mount_id", 91, 1],
+      ["Flags6", 92, 4]
+    ],
+    "regions": [["BufStatus", 4, 36]]
+  },
+  "0x076": {
+    "_source": "src/map/packets/s2c/0x076_group_effects.h, Members[5] of 48 bytes",
+    "f": [],
+    "regions": [["Members", 4, 244]]
+  },
+  "0x052": { "_source": "0x052_eventucoff.h", "f": [["Mode", 4, 4]], "regions": [] },
+  "0x0f6": { "_source": "0x0f6_tracking_state.h", "f": [["State", 4, 1]], "regions": [] },
+  "0x111": {
+    "_source": "0x111_roe_activelog.h, records[64] of 4 bytes",
+    "f": [], "regions": [["records", 4, 260]]
+  }
+}

@@ -21,10 +21,14 @@ public partial class EntityRenderer : Node3D
         public Skeleton3D? Skel;
         public AnimationDriver? Driver;
         public CharacterModel? Model;
-        public string? Clip;
+        public string? Clip;          // current base (lower-body) clip
+        public string? Overlay;       // current overlay (upper-body) clip, if any
+        public double ActionEndMs;    // while >now, a one-shot action motion is playing; don't override with locomotion
         public bool ModelTried;       // resolution attempted for the current (Known) look
         public Vector3 LastPos;
         public double StillFor;       // seconds since last significant move (for idle/walk hysteresis)
+        public bool Fresh = true;     // first update: place exactly rather than sliding in from the origin
+        public float Phase;           // per-entity clip phase, so a crowd does not breathe in lockstep
         public MeshInstance3D? HpFill; // thin billboarded HP bar under the nameplate (shown when damaged)
     }
 
@@ -102,21 +106,32 @@ public partial class EntityRenderer : Node3D
                     Modulate = ColorFor(e),
                 };
                 n.Root.AddChild(n.Tag);
+                // Derived from the entity id so it is stable across respawns and does not need a random
+                // source; the multiply-and-fold keeps neighbouring ids from landing on the same phase.
+                n.Phase = ((e.Id * 2654435761u) % 997u) / 997f;
                 AddChild(n.Root);
                 _nodes[e.Id] = n;
             }
 
             EnsureVisual(n, e);
 
-            // Move + face heading; drive idle/walk from movement.
-            float moved = n.Root.Position.DistanceTo(pos);
-            n.StillFor = moved > 0.02f ? 0 : n.StillFor + delta;
-            n.Root.Position = pos;
-            if (moved > 0.001f)
-            {
-                var dir = (pos - n.LastPos) with { Y = 0 };
-                if (dir.LengthSquared() > 1e-4f) n.Root.Rotation = new Vector3(0, Mathf.Atan2(dir.X, dir.Z), 0);
-            }
+            // Move + face the SERVER heading (a real 0-255 byte); drive idle/walk from movement.
+            // (Deriving facing from the movement delta only turned entities while walking, snapped to input
+            //  directions, and was axis-flipped — the server heading is authoritative and always valid.)
+            // Server position updates arrive at a couple of hertz, so assigning them directly makes every
+            // NPC teleport between stops. Chase the last reported position instead: the walk clip then lines
+            // up with real motion, which is what makes a patrolling mob read as walking a path. A large jump
+            // (a spawn, a warp, a zone line) is applied instantly rather than slid across the map.
+            float gap = n.Root.Position.DistanceTo(pos);
+            if (n.Fresh || gap > 12f) { n.Root.Position = pos; n.Fresh = false; }
+            else n.Root.Position = n.Root.Position.Lerp(pos, Mathf.Clamp((float)delta * 9f, 0f, 1f));
+            // "Moving" is judged from the SERVER deltas, not from our own smoothing, or the chase itself
+            // would read as movement for a frame after the target stops.
+            float reported = n.LastPos.DistanceTo(pos);
+            n.StillFor = reported > 0.02f ? 0 : n.StillFor + delta;
+            // Turn toward the server heading rather than snapping, for the same reason.
+            float wantYaw = HeadingToYaw(e.Rotation);
+            n.Root.Rotation = new Vector3(0, Mathf.LerpAngle(n.Root.Rotation.Y, wantYaw, Mathf.Clamp((float)delta * 10f, 0f, 1f)), 0);
             n.LastPos = pos;
             n.Tag.Text = string.IsNullOrEmpty(e.Name) ? $"#{e.Index:X4}" : e.Name;
             UpdateHpBar(n, e, ws.CurrentTargetId == e.Id);
@@ -129,21 +144,18 @@ public partial class EntityRenderer : Node3D
             n.Tag.Modulate = tc;
             n.Tag.Visible = tc.A > 0.02f;
 
-            if (n.Driver is not null && n.Model is not null)
+            if (n.Driver is not null && n.Model is not null && n.Skel is not null
+                && Time.GetTicksMsec() >= n.ActionEndMs)   // don't stomp a one-shot action motion mid-play
             {
-                bool walking = n.StillFor < 0.25;
-                string? want = walking ? n.Model.FindClip("wlk", "run", "mov") : n.Model.FindClip("idl", "dw0", "brth");
+                bool walking = n.StillFor < 0.45; // hysteresis: stay "walking" across gaps between server pos updates
+                // A corpse holds the death pose and does not idle or run. HP% 0 with a known type is the
+                // signal; unknown-type entities have not reported HP yet, so they are left alone.
+                bool dead = e.Hpp == 0 && e.TypeKnown;
+                // Normal movement is running (walk is a slow toggle we don't expose), so prefer the run clip.
+                string? want = dead ? n.Model.FindClip("ded", "dbm", "idl")
+                             : walking ? n.Model.FindClip("run", "mov", "wlk") : n.Model.FindClip("idl", "dw0", "brth");
                 want ??= n.Model.FindClip(""); // any clip as a last resort
-                if (want is not null && want != n.Clip && n.Skel is not null)
-                {
-                    var clip = n.Model.Clip(want);
-                    if (clip is { } c)
-                    {
-                        n.Driver.Setup(n.Skel, c.tracks, c.frames, c.fps);
-                        n.Driver.Loop = true;
-                        n.Clip = want;
-                    }
-                }
+                if (want is not null) SetMotion(n, want, loop: true);
             }
         }
 
@@ -162,6 +174,19 @@ public partial class EntityRenderer : Node3D
         }
         else ring.Visible = false;
     }
+
+    /// FFXI heading byte (0-255 over a full circle) -> Godot Y yaw. The offset/sign folds in FFXI's heading
+    /// convention, our (-X) coordinate flip, and the quarter turn the FFXI skeleton's root bone carries in
+    /// every clip (idle and locomotion alike, which is why the body used to run forward while facing left).
+    /// One knob for the player and every entity, since both go through this. Verified by VELLICHOR_WALKTEST,
+    /// which walks all four directions and checks the rendered forward vector against the travel vector.
+    // Pi, not Pi/2. The player's heading used to be computed with a plain atan2 that sat a quarter turn
+    // away from the server's worldAngle(), and this knob was tuned to cancel that. Entities never went
+    // through that formula (their rotation byte comes straight off the wire), so they were rendered a
+    // quarter turn out the whole time. With the player on the server's own formula, one value is right
+    // for both.
+    public const float HeadingOffset = 0f;
+    public static float HeadingToYaw(byte rot) => -(rot / 256f * Mathf.Tau) + HeadingOffset;
 
     /// Show a small HP bar under an entity's nameplate when it's damaged (Hpp 1..99) or is the current
     /// target; hide it otherwise. Fill width = Hpp%, color green->red. One billboarded quad per entity.
@@ -191,6 +216,67 @@ public partial class EntityRenderer : Node3D
             new Color(Mathf.Lerp(0.9f, 0.2f, f), Mathf.Lerp(0.15f, 0.85f, f), 0.2f); // red(low)->green(high)
     }
 
+    /// Play a motion on an entity as a FULL-BODY lower+upper pair. FFXI splits each motion into a lower-body
+    /// ("...0") and upper-body ("...1") clip; playing only one animates half the body. This sets the lower
+    /// half as the base and overlays the upper half so the whole body moves. Locomotion (idl/wlk/run) has no
+    /// upper sibling, so this behaves exactly as before for those. Returns the motion length in seconds.
+    private float SetMotion(EntNode n, string baseWant, bool loop)
+    {
+        if (n.Driver is null || n.Skel is null || n.Model is null) return 0f;
+        var (lo, up) = n.Model.MotionHalves(baseWant);
+        string bc = lo ?? baseWant;
+        string? oc = up is not null && up != bc ? up : null;
+        if (bc == n.Clip && oc == n.Overlay) return 0f;   // already playing this pair
+        if (n.Model.Clip(bc) is not { } cb) return 0f;
+        n.Driver.Setup(n.Skel, cb.tracks, cb.frames, cb.fps);
+        float dur = cb.fps > 0.01f ? cb.frames / cb.fps : 0f;
+        if (oc is not null && n.Model.Clip(oc) is { } cu)
+        {
+            n.Driver.SetOverlay(cu.tracks, cu.frames, cu.fps);
+            if (cu.fps > 0.01f) dur = Mathf.Max(dur, cu.frames / cu.fps);
+        }
+        else n.Driver.ClearOverlay();
+        n.Driver.Loop = loop;
+        // Start a looping clip at a per-entity offset. Without this every idle in a crowded town breathes on
+        // the same frame, which is the single most artificial-looking thing about a group of NPCs.
+        if (loop && dur > 0.01f) n.Driver.Seek(n.Phase * dur);
+        n.Clip = bc; n.Overlay = oc;
+        return dur;
+    }
+
+    /// Play a one-shot full-body action motion (weaponskill/spell/ability/hit-reaction) on an entity, then
+    /// automatically revert to locomotion when it finishes. <paramref name="motion"/> is a clip name/prefix
+    /// (e.g. "rx" hit-reaction, "mb" cast); combat code calls this when the server reports an action.
+    public void PlayAction(uint id, string motion, double holdMs = 0)
+    {
+        if (!_nodes.TryGetValue(id, out var n) || n.Model is null || n.Skel is null || n.Driver is null) return;
+        if (n.Model.FindClip(motion) is not { } m) return;
+        n.Clip = null; n.Overlay = null;                 // force SetMotion to (re)apply even if same as current
+        float dur = SetMotion(n, m, loop: false);
+        n.ActionEndMs = Time.GetTicksMsec() + (holdMs > 0 ? holdMs : System.Math.Max(300.0, dur * 1000.0));
+    }
+
+    // Melee rounds alternate between the swing variants the battle DAT provides (at00, at10, at20, ...) so
+    // repeated hits do not look like one frame stuck on repeat.
+    private readonly Dictionary<uint, int> _swingVariant = new();
+
+    private string AttackClip(uint id)
+    {
+        _swingVariant.TryGetValue(id, out int v);
+        _swingVariant[id] = v + 1;
+        if (!_nodes.TryGetValue(id, out var n) || n.Model is null) return "at0";
+        // Probe which variants this model actually has rather than assuming three.
+        int have = 0;
+        while (have < 5 && n.Model.FindClip($"at{have}") is not null) have++;
+        return have == 0 ? "at0" : $"at{v % have}";
+    }
+
+    /// The rendered position of an entity node, for verification harnesses. Null if it has no node.
+    public Vector3? PositionOf(uint id) => _nodes.TryGetValue(id, out var n) ? n.Root.Position : null;
+
+    /// The clip an entity node is currently playing, for verification harnesses.
+    public string? ClipOf(uint id) => _nodes.TryGetValue(id, out var n) ? n.Clip : null;
+
     private long _lastFxSeq;
 
     /// Spawn floating damage/heal numbers for combat events newer than the last we showed, positioned over
@@ -207,6 +293,23 @@ public partial class EntityRenderer : Node3D
             var col = e.Kind == 1 ? new Color(0.4f, 1f, 0.5f) : new Color(1f, 0.95f, 0.9f);
             string txt = e.Kind == 2 ? "miss" : (e.Kind == 1 ? "+" : "") + e.Amount;
             FloatingText.Spawn(this, tn.Root.Position + new Vector3(0, 2.2f, 0), txt, col);
+            // A landed hit (damage, not a heal or a miss) makes the target flinch — a full-body "rx" reaction
+            // over its locomotion, auto-reverting when done. First live use of the lower+upper motion pairing.
+            if (e.Kind == 0 && e.Amount > 0) PlayAction(e.Target, "rx");
+            // And the attacker swings. The battle-stance DAT merged into every PC model supplies at00/at01
+            // (attack swing, lower + upper) and btl0/btl1 (combat stance); a weaponskill uses the same swing
+            // until the per-weaponskill motion DATs are wired, and magic keeps its existing "mb" cast motion.
+            if (e.Actor != 0 && e.Actor != e.Target)
+                PlayAction(e.Actor, e.Category == 4 ? "mb" : AttackClip(e.Actor));
+            // Impact effect on the target, coloured by the spell's real element (cmd_arg off the action
+            // packet). A heal reads green regardless of element, a physical hit reads as a pale spark.
+            Color tint = e.Kind == 1 ? new Color(0.45f, 1f, 0.55f)
+                       : e.Category == 4 && Vellichor.UI.Menus.GameData.SpellElement.TryGetValue((int)e.ActionId, out var el)
+                            ? EffectFx.ElementColor(el)
+                            : EffectFx.ElementColor(0);
+            float scale = e.Category == 4 ? 1.3f : e.Category == 3 ? 1.6f : 0.9f;   // magic, weaponskill, swing
+            EffectFx.Burst(this, tn.Root.Position + new Vector3(0, 1.1f, 0), tint, scale,
+                           e.Category == 3 ? 140 : 90);
         }
     }
 

@@ -39,3 +39,4 @@ dist/
 *.dmg
 *.app/
 *.zip
+.run-heartbeat

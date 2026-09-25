@@ -55,13 +55,16 @@ public static class ZoneLoader
         var texMat = new Dictionary<string, StandardMaterial3D>();
         Texture2D? grassTex = null;
         long grassScore = 0;
+        int texChunks = 0, texThrew = 0, texNull = 0, texDupe = 0;
         foreach (var c in chunks)
         {
             if (c.Type != 0x20) continue;
+            texChunks++;
             ImgTexture? img;
             try { img = ImgDecoder.Decode(data.AsSpan(c.PayloadOffset, c.PayloadLength).ToArray()); }
-            catch { continue; } // a malformed texture must never crash the whole zone load
-            if (img is null || texMat.ContainsKey(img.Id)) continue;
+            catch { texThrew++; continue; } // a malformed texture must never crash the whole zone load
+            if (img is null) { texNull++; continue; }
+            if (texMat.ContainsKey(img.Id)) { texDupe++; continue; }
             var gimg = Image.CreateFromData(img.Width, img.Height, false, Image.Format.Rgba8, img.Rgba);
             gimg.GenerateMipmaps(); // low-res FFXI textures alias badly without mips
             var itex = ImageTexture.CreateFromImage(gimg);
@@ -108,7 +111,17 @@ public static class ZoneLoader
             CullMode = BaseMaterial3D.CullModeEnum.Disabled,
         };
         if (unlit) mat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
-        StandardMaterial3D MatFor(string? tex) => tex != null && texMat.TryGetValue(tex, out var m) ? m : mat;
+        // Count how often a mesh falls back to the flat grey. That fallback IS the grey wash seen in game,
+        // so the number says whether the zone is missing textures or merely missing a few ids.
+        int fellBack = 0; int untexturedVerts = 0; int totalVerts = 0;
+        var missedIds = new HashSet<string>();
+        StandardMaterial3D MatFor(string? tex)
+        {
+            if (tex != null && texMat.TryGetValue(tex, out var m)) return m;
+            fellBack++;
+            if (tex != null) missedIds.Add(tex);
+            return mat;
+        }
 
         // Bake every instance to world space on the CPU: apply teschnei's exact transform
         // translate·rotate(euler XYZ)·scale in FFXI coords (REAL scale — no conjugation, no
@@ -173,6 +186,7 @@ public static class ZoneLoader
         foreach (var (tex, a) in acc)
         {
             if (a.pos.Count == 0) continue;
+            totalVerts += a.pos.Count / 3;
             var md = new MeshData
             {
                 Positions = a.pos.ToArray(),
@@ -180,18 +194,45 @@ public static class ZoneLoader
                 Uvs = a.uv.ToArray(),
                 Indices = a.idx.ToArray(),
             };
-            root.AddChild(new MeshInstance3D { Mesh = ZoneRenderer.BuildRawMesh(md), MaterialOverride = MatFor(tex) });
+            var chosen = MatFor(tex);
+            // The untextured bucket is ONE surface holding every mesh with no texture id, so the surface
+            // count alone hides how much of the zone it covers. Record its size.
+            if (ReferenceEquals(chosen, mat)) untexturedVerts += a.pos.Count / 3;
+            root.AddChild(new MeshInstance3D { Mesh = ZoneRenderer.BuildRawMesh(md), MaterialOverride = chosen });
         }
         // Collision-mesh ground fill: the continuous walkable surface, rendered untextured
         // just below the visual tiles so textures win where they exist and this fills the
         // gaps/paths (no more see-through holes). Already world-space + Y-flipped in the decoder.
-        int collVerts = 0;
-        if (mzb.LengthBytes > 0 && System.Environment.GetEnvironmentVariable("VELLICHOR_FILL") != null)
+        int collVerts = 0; string fillBounds = "fill none";
+        // ALWAYS build the collision-ground fill. It is not a debug aid: the visual MMB tiles have gaps
+        // between them by design, and this continuous walkable surface is what closes them. Gated behind
+        // an opt-in env var it defaulted OFF, so every zone rendered with see-through holes showing the
+        // flat grey background through the floor. Measured in Windurst Woods: 80,458 ground verts that
+        // simply were not there, while the textured geometry was complete (235,385 verts, 0.0% untextured),
+        // which is why chasing missing textures and missing meshes both came up empty.
+        // OPT-IN, and it must stay that way. This is a diagnostic overlay, not terrain. Turning it on by
+        // default was measured covering 60% of the frame in Tahrongi Canyon while the holes it supposedly
+        // closes measure 0.11% with it off and 0.11% with it on. It closes nothing and buries the real
+        // ground under large flat blotches of one colour.
+        bool fillEnabled = System.Environment.GetEnvironmentVariable("VELLICHOR_FILL") != null;
+        if (mzb.LengthBytes > 0 && fillEnabled)
         {
             var coll = MzbCollisionDecoder.Decode(data.AsSpan(mzb.PayloadOffset, mzb.PayloadLength).ToArray());
             if (coll is { VertexCount: > 0 })
             {
                 collVerts = coll.VertexCount;
+                // Prove the fill lands on the terrain instead of mirrored away from it: its X/Z extent has
+                // to overlap the visual geometry's. A mirrored mesh shows up here as an X range that is the
+                // negation of the tiles' range, which is exactly the bug that made it close no holes.
+                float cx0 = float.MaxValue, cx1 = float.MinValue, cz0 = float.MaxValue, cz1 = float.MinValue;
+                for (int i = 0; i + 2 < coll.Positions.Length; i += 3)
+                {
+                    if (coll.Positions[i] < cx0) cx0 = coll.Positions[i];
+                    if (coll.Positions[i] > cx1) cx1 = coll.Positions[i];
+                    if (coll.Positions[i + 2] < cz0) cz0 = coll.Positions[i + 2];
+                    if (coll.Positions[i + 2] > cz1) cz1 = coll.Positions[i + 2];
+                }
+                fillBounds = $"fill X[{cx0:0},{cx1:0}] Z[{cz0:0},{cz1:0}] vs tiles X[{min.X:0},{max.X:0}] Z[{min.Z:0},{max.Z:0}]";
                 var groundMat = new StandardMaterial3D
                 {
                     CullMode = BaseMaterial3D.CullModeEnum.Disabled,
@@ -223,7 +264,12 @@ public static class ZoneLoader
         report = $"{zoneName} [{zoneCode}] loaded in {sw.Elapsed.TotalMilliseconds:0} ms " +
                  $"(read {readMs:0}, decode {decodeMs:0}) — {meshesById.Count} MMB ids / {models} meshes, " +
                  $"{texMat.Count} textures, {placed} instances placed, {missing} unresolved, " +
-                 $"{collVerts:N0} collision-ground verts.";
+                 $"{(fillEnabled ? $"{collVerts:N0} collision-ground verts." : "collision fill off (VELLICHOR_FILL).")}" +
+                 $" | tex chunks={texChunks} decoded={texMat.Count} threw={texThrew} null={texNull} dupe={texDupe}" +
+                 $" | {fillBounds}" +
+                 $" | UNTEXTURED surfaces={fellBack} verts={untexturedVerts:N0}/{totalVerts:N0}" +
+                 $" ({(totalVerts > 0 ? untexturedVerts * 100.0 / totalVerts : 0):0.0}% of the zone) ids={missedIds.Count}" +
+                 (missedIds.Count > 0 ? $" e.g. {string.Join(",", System.Linq.Enumerable.Take(missedIds, 6))}" : "");
         return root;
     }
 

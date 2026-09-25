@@ -109,18 +109,28 @@ public static class MzbCollisionDecoder
                 float wx = c0x * lx + c1x * ly + c2x * lz + ox;
                 float wy = c0y * lx + c1y * ly + c2y * lz + oy;
                 float wz = c0z * lx + c1z * ly + c2z * lz + oz;
-                positions.Add(wx);
+                // Negate X **and** Y, exactly as the visual tile path does
+                // (ZoneLoader: "float wx = -wf.X, wy = -wf.Y, wz = wf.Z; // negate X (un-mirror) + Y (up)").
+                // Only Y was negated here, so this whole mesh was mirrored across X against the terrain it
+                // is supposed to sit under: it closed none of the holes it was built to close and laid
+                // surfaces over places that had none.
+                positions.Add(-wx);
                 positions.Add(-wy); // FFXI Y-down -> Godot Y-up
                 positions.Add(wz);
             }
-            // Reverse winding to compensate for the Y-negation above (a mirror flips winding);
-            // otherwise computed normals point INTO the surface and it renders inside-out.
+            // Two axis negations (X and Y) preserve winding parity, so the blanket reversal that
+            // compensated for the single Y-negation is gone. Only the placement's OWN reflection matters
+            // now, which is the same rule the visual path applies via fbasis.Determinant() < 0.
+            float det = c0x * (c1y * c2z - c1z * c2y)
+                      - c1x * (c0y * c2z - c0z * c2y)
+                      + c2x * (c0y * c1z - c0z * c1y);
+            bool reverse = det < 0;
             var mi = meshIdx[geoOff];
             for (int t = 0; t + 2 < mi.Length; t += 3)
             {
                 indices.Add(baseIdx + mi[t]);
-                indices.Add(baseIdx + mi[t + 2]);
-                indices.Add(baseIdx + mi[t + 1]);
+                indices.Add(baseIdx + mi[t + (reverse ? 2 : 1)]);
+                indices.Add(baseIdx + mi[t + (reverse ? 1 : 2)]);
             }
         }
 

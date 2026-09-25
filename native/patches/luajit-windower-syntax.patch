@@ -1,0 +1,87 @@
+diff --git a/src/lj_parse.c b/src/lj_parse.c
+index 00a6438..22a6919 100644
+--- a/src/lj_parse.c
++++ b/src/lj_parse.c
+@@ -2134,6 +2134,36 @@ static BCPos expr_primary_nav(LexState *ls, ExpDesc *v, int eflags)
+       return xpc;
+     }
+     var_lookup(ls, v, name);
++  } else if (ls->tok == TK_function) {
++    /* Vellichor extension, matching Windower 4's patched Lua: a function literal is a valid call target, so
++    ** `function() ... end()` works without wrapping it in parentheses. Parsing it here rather than in
++    ** expr_simple is what lets the suffix loop below see the call. With no suffix the result is identical to
++    ** the stock path, so plain function expressions are unaffected.
++    */
++    lj_lex_next(ls);
++    parse_body(ls, v, 0, ls->linenumber);
++  } else if (ls->tok == TK_string || ls->tok == TK_number || ls->tok == TK_nil ||
++	     ls->tok == TK_true || ls->tok == TK_false) {
++    /* Vellichor extension, to match Windower 4's patched Lua: a method call directly on a literal, i.e.
++    ** 'fmt':format(x) or true:fn() rather than ('fmt'):format(x). The ':' lookahead gate lives in
++    ** expr_simple, which is the only caller that can reach here with a literal; peeking again here would
++    ** leave two pending lookaheads in the lexer.
++    */
++    switch (ls->tok) {
++    case TK_string:
++      expr_init(v, VKSTR, 0);
++      v->u.sval = strV(&ls->tokval);
++      break;
++    case TK_number:
++      expr_init(v, (LJ_HASFFI && tviscdata(&ls->tokval)) ? VKCDATA : VKNUM, 0);
++      copyTV(ls->L, &v->u.nval, &ls->tokval);
++      break;
++    case TK_nil: expr_init(v, VKNIL, 0); break;
++    case TK_true: expr_init(v, VKTRUE, 0); break;
++    default: expr_init(v, VKFALSE, 0); break;
++    }
++    lj_lex_next(ls);
++    expr_discharge(ls->fs, v);
+   } else {
+   err:
+     err_syntax(ls, LJ_ERR_XSYMBOL);
+@@ -2212,21 +2242,32 @@ static void expr_primary(LexState *ls, ExpDesc *v, int eflags)
+ static void expr_simple(LexState *ls, ExpDesc *v, int eflags)
+ {
+   switch (ls->tok) {
++  /* Vellichor extension, matching Windower 4's patched Lua: a literal followed by ':' is a method-call
++  ** target, so 'fmt':format(x) and true:fn() parse without the usual parentheses. Hand those to the
++  ** primary/suffix parser so the ':' suffix is consumed. Gated on the lookahead, so f"str" and every other
++  ** literal-argument form parses exactly as before. Windower's own libraries rely on this, and GearSwap
++  ** cannot load its dependencies without it.
++  */
+   case TK_number:
++    if (lj_lex_lookahead(ls) == ':') { expr_primary(ls, v, eflags); return; }
+     expr_init(v, (LJ_HASFFI && tviscdata(&ls->tokval)) ? VKCDATA : VKNUM, 0);
+     copyTV(ls->L, &v->u.nval, &ls->tokval);
+     break;
+   case TK_string:
++    if (lj_lex_lookahead(ls) == ':') { expr_primary(ls, v, eflags); return; }
+     expr_init(v, VKSTR, 0);
+     v->u.sval = strV(&ls->tokval);
+     break;
+   case TK_nil:
++    if (lj_lex_lookahead(ls) == ':') { expr_primary(ls, v, eflags); return; }
+     expr_init(v, VKNIL, 0);
+     break;
+   case TK_true:
++    if (lj_lex_lookahead(ls) == ':') { expr_primary(ls, v, eflags); return; }
+     expr_init(v, VKTRUE, 0);
+     break;
+   case TK_false:
++    if (lj_lex_lookahead(ls) == ':') { expr_primary(ls, v, eflags); return; }
+     expr_init(v, VKFALSE, 0);
+     break;
+   case TK_dots: {  /* Vararg. */
+@@ -2243,8 +2284,10 @@ static void expr_simple(LexState *ls, ExpDesc *v, int eflags)
+     expr_table(ls, v);
+     return;
+   case TK_function:
+-    lj_lex_next(ls);
+-    parse_body(ls, v, 0, ls->linenumber);
++    /* Routed through expr_primary so a call suffix on a function literal is picked up (see the note there).
++    ** Without a suffix this behaves exactly as the stock path did.
++    */
++    expr_primary(ls, v, eflags);
+     return;
+   case '|': case TK_or_:
+     parse_shortfunc(ls, v, NULL, eflags, ls->linenumber);
