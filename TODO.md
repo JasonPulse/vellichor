@@ -79,6 +79,11 @@ Reclassified 2026-11-26. Only items that cannot move until Jason acts are here. 
 place below with their notes updated; every retail look, retail capture, DLL lookup and second-player test
 was moved back to agent work as an `UNBLOCKED 2026-11-26` note.
 
+- [ ] Create a classic GitHub PAT with only `write:packages` and give it through the secret card (it timed out
+      twice on 2026-11-28). It uploads the DAT subset to private GHCR, becomes xiherald's `GHCR_TOKEN` secret
+      and the cluster's ghcr pull secret. Unblocks the CI-built portrait renderer, which fixes Milliennial's
+      Herald portrait (stale renderer image maps Mithra body 31 to plate `ROM/52/44`; the tree has Savage `52/43`).
+      Workflow and scripts are in xiherald `tools/portraits/` and `.github/workflows/renderer.yml`.
 - [ ] Run the release workflow with a push, so release.yml's LuaJIT copy steps run in CI.
       Item: "LuaJIT native packaging for win-x64 + export bundling".
 - [ ] Decide whether to keep shipping the battle-mode table derived from Windower's BSD-licensed
@@ -2496,11 +2501,20 @@ Bugs in our code that Gordian's docs expose (confirmed by reading our source 202
       2026-11-28 built: AnimationDriver keys carry scale (non-finite becomes 1), applied per bone, reset to 1
       on each clip change. Offline: walking Hume renders whole (artifacts/gordian/walk_scale.png). Left: see
       in game a model that hides a part by scale (a bow or second blade during its sheathe).
-- [ ] **ATRAC3 music and sound never decode.** `SoundDecoder.cs` hard-codes codec 0 for BGMStream and
+- [~] **ATRAC3 music and sound never decode.** `SoundDecoder.cs` hard-codes codec 0 for BGMStream and
       rejects codec 3. 81 of 224 music files and 1,006 effects are ATRAC3. G has a clean-room decoder and
       full spec: `docs/audio/atrac3.md` (192 bytes per channel per 1024 samples, XOR key is the first
       block with `A0 02 4E 9F` XORed into each channel's first 4 bytes, music loop `loopStart`, effect loop
       `loopStart-1024`, `music069/071/900` keep their last 3 blocks unobfuscated).
+      2026-11-28 built: GordianXI's clean-room decoder ported (Vellichor.Dat/Atrac3/, MIT, attributed in each
+      file) with Atrac3Decoder doing FFXI's XOR unwrapping; SoundDecoder reads the format at 0x0C for music too,
+      routes format 3 there (effect loop = loopStart - 1024), skips encrypted .spw, and makes an ADPCM filter of
+      5+ a silent block. Diagnosis: 81 of 222 tracks are format 3; music040/069/071 decode to 99-174 s with
+      zero-crossing rates 0.014-0.038 and L/R correlation 0.44-0.84 (an ADPCM track reads 0.054 / 0.28; noise
+      would be about 0.5 / 0), WAVs in the scratchpad. Left, live: hear one. ATRAC3 day music is only in ToAU
+      and [S] zones (Aht Urhgan Whitegate 178, Windurst Waters [S] 182), which XiHeadless's zone graph cannot
+      route to overland (PupBrain notes the same); the effect banks using it (se007, se032, se041...) were not
+      hit by any run yet.
 
 Lighting and sky. COVERED, not to be worked from this list: Jason 2026-11-28 says lighting is already
 covered and barjack is handling it. The items stay below as reference only, so his work can be compared
@@ -2557,11 +2571,6 @@ Zone rendering:
       max life 0 linking a 0x1F/0x2E mesh is a static layer (Bibiki's open sea is `umi1`). Animation is the
       generator's own ops 0x27/0x28 (float UV velocity at +4) and 0x2E (near +4, far +8 fade), not an mztm
       chunk (G `particles.md:7-11,97-109`). Answers the "Left:" list on the water item above.
-- [ ] **Mesh lookup ranking for placements and generators.** Our `meshesById` is last-wins and the chunk
-      name map first-wins. G (`ZoneMeshTemplates.cs:62,86`): placements by own name, last word of a spaced
-      name, then id alias; generator links by first section with that id unless a later one is named the
-      id, then own dir, parents, whole file. Fixed real mis-draws (South Gustaberg cliffs over the bay,
-      Port Jeuno barriers).
 - [ ] **Placements bound to a generator.** BlockID at +0x34 not starting `_` or `@` is drawn by its
       generator and the static copy dropped. We do the reverse and draw them opaque.
 - [~] **Back-face culling and alpha rules.** Submesh +18 bit 0x2000 = double-sided, else cull back faces,
@@ -2573,17 +2582,33 @@ Zone rendering:
       48-byte vertex goes by bit 1). Offline Windurst Woods both ways and live East Sarutabaruta render whole,
       no holes (artifacts/gordian/cull_back_*.png, artifacts/live/gordian_batch1d.png). Not built: the 0.375
       cutout test against 4 x vertex alpha x texel alpha.
-- [ ] **Wind sway.** 48-byte vertex (config bit 1 of u32 at +4) carries a wind offset at +0x0C that
+- [~] **Wind sway.** 48-byte vertex (config bit 1 of u32 at +4) carries a wind offset at +0x0C that
       `MmbDecoder` drops. `pos + factor*offset`, period 5.15 s, amplitude 0.54, mean 0.5811, cos
       {-0.3292,-0.2476,0.0147,-0.0191}, sin {0.0804,-0.0490,0.0719,-0.0495}, per-placement phase from a
       position hash (G `ZoneWind.cs:38-56`). 69 zones. Also check our stride for vertex kind 3.
-- [ ] **Draw distance, LOD and culling tables, retail measured.** ZoneDef +0x38/+0x3C LOD thresholds;
+      2026-11-28 built: MmbDecoder reads the 48-byte vertex's wind offset (layout by bit 1 of the kind, which also
+      fixes kind 3's stride); ZoneLoader batches swaying meshes apart, carries world offset + placement phase
+      (Gordian's position hash) as CUSTOM0, and draws them with ZoneLoader.WindMaterial, a generated shader that
+      matches SurfaceMaterial plus VERTEX += offset x zone_wind(phase) (Gordian's 5.15 s, four-harmonic, 0.54
+      curve); SkyDriver tints it through "albedo_color". Dev hook VELLICHOR_WIND=<scale>, 0 off. Offline Valkurm
+      Dunes (84,0,-69): 111,867 swaying verts, largest offset 0.53; at scale 12 the bushes change shape between
+      frames (artifacts/gordian/wind12_40.png vs wind12_120.png); at scale 1 and 0 the scene draws the same.
+      Why the palms stay still: probe windids shows only the _h (high detail) variants carry wind offsets
+      (_kin_w01_h ...), and the MZB places the palms near (84,-69) as _kin_w01_m. Retail swaps to _h inside the
+      record's +0x38 LOD distance (the draw distance / LOD item below), which our whole-zone batches cannot do per
+      placement. So the palms sway once LOD selection exists. Left: that, and see sway live.
+- [~] **Draw distance, LOD and culling tables, retail measured.** ZoneDef +0x38/+0x3C LOD thresholds;
       +0x40 own distance used only when +0x46 bit 0; +0x40 == 1.0 is a collision-only proxy never drawn (384
       in Southern San d'Oria, we draw them); +0x48 culling table, tables at header +0x14. `_h/_m/_l` ARE LOD
       variants (contradicts the "lower-detail meshes not found" note). Vanilla retail with Windower's
       DrawDistance off: global cut is 0x2F +0x58 x1 with floor 43, distance to placement origin (G
       `ZoneDefDecoder.cs:177-211`, `viewport-and-terrain.md:300-418`). This is the retail answer for the
       draw-distance decision under Needs Jason.
+      2026-11-28 partly built: MzbInstance.DrawDistance (+0x40); placements at exactly 1.0 (collision-only proxies)
+      are no longer drawn, counted in the zone report. Offline Southern San d'Oria: "384 collision proxies
+      skipped" (Gordian's count), scene whole (artifacts/gordian/sando_proxies.png). Not built: LOD variant
+      selection (which also keeps the swaying _h palms from showing, see Wind sway), own distances, the global
+      cut and culling tables; those wait on the draw-distance decision under Needs Jason.
 - [ ] **Building interiors.** Rooms from 0x36 `m` volumes (interior id +0x2C), plug at ZoneDef +0x50,
       interior DAT id + 0x64 (id + 0x14768 - 0x271 from 0x271). Draw within 6 yalms, hide the plug, merge
       its collision, light from its `ev10` (G `viewport-and-terrain.md:476-492`).
@@ -2609,9 +2634,15 @@ Entities and animation:
       sword natively (dev hook VELLICHOR_WEAPON_NATIVE=1) drops it at the feet at rest
       (artifacts/gordian/wpn_native.png vs wpn_tuned.png). Next: where the sheathed position comes from (the
       reference offsets, or a clip in another pack), then the re-parent at draw. probe wjoints / animbone help.
-- [ ] **Battle pack per weapon from the DAT.** Main weapon Info byte 3, numbered per race (G
+- [~] **Battle pack per weapon from the DAT.** Main weapon Info byte 3, numbered per race (G
       `entities-and-animation.md:189-190`). Answers "Per-weapon battle motion, remaining half", which
       assumed a DLL table was needed.
+      2026-11-28 built: ModelResolver.BattleAnimPaths takes the main weapon's Info byte 3 through GordianXI's
+      per-race type-to-pack table (bare hands: the race's hand-to-hand type), the fingerprint kept as fallback;
+      EntityModelCache masks the slot tag before testing for bare hands. Data check: Hume male sword 183 names
+      type 1 (ROM/32/14), great sword 66 type 4. Found live: Zzthenenfen fights with main model 21, which no
+      race's weapon table has, so it falls back; its off-hand hit (sub_kind 1) found no bti* in the 3-swing pack.
+      Left: see a hand-to-hand pack live (bare hands or a known knuckle model) play bti* / kicks.
 - [ ] **Effects attach to actors and joints.** Generator header u16 at +0x00: attach type low 4 bits,
       source joint ref bits 4-9, target joint ref bits 10-15; +0x02 bit 0 source-oriented; +0x10/+0x14 actor
       scale. Types 1 source, 2 target, 3 source to target, 4/5 facing, 6 target to source, 9 source weapon.
@@ -2642,6 +2673,14 @@ Entities and animation:
 - [ ] Smaller: gear occlusion (0x2A header byte 3 vs 0x8010 byte 13 displayType, fixes hair through
       helmets), blur aura from section 0x5E (shell radius x 0.00015, alpha/96), target flash (3 pulses of
       0.72 s, +0.5 light), footprints `fbib/fmrk` (180 frames, 0.30 x 0.38 yalm).
+      2026-11-28 gear occlusion built (the rest of this line is not): ModelDecoder groups character pieces by
+      texture and 0x8010 display type and tags each with its part's occlude type (MeshData.OccludeType /
+      DisplayType); CharacterModel.DecodeAssembled drops pieces the worn set hides (MeshData.GearHides) and logs
+      "[gear] occlusion hid N". Offline: Hume male head 22 + body 3 hides 4 piece groups (occludes 0x05, 0x12),
+      no hair through the hood (artifacts/gordian/occl_helm.png); bare head keeps its hair (occl_bare.png).
+      Live 2026-11-28 (Mhaura): 20 dressed characters built with occlusion, e.g. "[gear] occlusion hid 2 piece
+      group(s); worn set occludes [0x00,0x01,0x12,0x22,0x31]", no exceptions, characters whole
+      (artifacts/live/gordian_town2.png). Left: Jason's look at a helmeted character next to retail.
 
 Collision and movement:
 
@@ -2692,9 +2731,15 @@ Events and cutscenes:
 - [ ] **Event gesture DATs.** Op 0x5B motion DATs at 32104+n (n<512), 49135+n, 56345+n (from 1024),
       59739+n (from 2048), 66339+n (from 3072); 0x66 packages 32360+2n or 32712+n; race tables 61171+n,
       87685+n, 102029+n (G `vm.md:89`). Answers "where theirs live is not found".
-- [ ] **Dialog control codes.** `08` player name, `09` speaker, `7F 34 n` auto-close, `7F 35/36` pauses,
+- [~] **Dialog control codes.** `08` player name, `09` speaker, `7F 34 n` auto-close, `7F 35/36` pauses,
       `7F 85` gender selector, `0B` choice start, `7F 94/99` padded numbers, `7F A0-AA` dates, `19 n`
       party names (G `docs/events/message-codes.md:15-110`). Check `DMsgDecoder.Readable` against these.
+      2026-11-28 built in DMsgDecoder.Readable: 08 player and 09 speaker names (Names.Player / Speaker, set by
+      MainEvents.EventNames); argument bytes of 02/03 and the one-byte codes, EF icons, unhandled 01 tags and
+      every 7F code (by Gordian's length table) are skipped instead of printing stray characters ("Objective: )",
+      the "4" of 7F 34); 7F 94 / 7F 99 print zero-padded numbers. Diagnosis: probe dmsg08 on Windurst Woods
+      renders "Zzthenenfen is paralyzed and cannot operate the furnace."; VELLICHOR_DMSGTEST PASS all checks.
+      Not built: 18 / 19 / 1C names, 7F A0-AA dates. Left: an NPC line naming the player, live.
 
 Audio:
 
