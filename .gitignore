@@ -40,3 +40,17 @@ dist/
 *.app/
 *.zip
 .run-heartbeat
+
+# Third-party Ashita addons and their libs are dropped in locally for testing (GPL, not ours to ship).
+plugins/*
+!plugins/README.md
+
+# Windower's own Lua libs, dropped in locally for testing (not ours to ship).
+addons/libs/
+# Windower's generated resource tables (res/<name>.lua), copied from a Windower install for testing.
+res/
+
+# Verification screenshots and Python bytecode (local evidence, not source)
+artifacts/
+.claude/skills/verify-vellichor/artifacts/
+__pycache__/

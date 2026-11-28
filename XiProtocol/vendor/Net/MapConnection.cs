@@ -29,6 +29,9 @@ public sealed class MapConnection : ISession
     ushort _clientId;       // our outgoing packet counter
     ushort _serverId;       // highest server packet id we've acked
     readonly object _sendLock = new();
+    // Set when a datagram arrives full, so the send loop answers at once instead of waiting out its cadence.
+    readonly AutoResetEvent _sendSoon = new(false);
+    long _lastCadenceMs = -400;
     readonly List<byte[]> _outQueue = new(); // pending sub-packets (each: full sub-packet incl header)
     volatile bool _running;
 
@@ -47,6 +50,30 @@ public sealed class MapConnection : ISession
         // event id never reached the parser (w.EventId stayed 0 -> generic auto-finish inert).
         _udp.ReceiveBufferSize = 1 << 20;
         _udp.Connect(mapServer); // matches the proven M1 path (Connect + Send/Receive)
+        ArmDrop();
+    }
+
+    // Test hook: VELLICHOR_DROP_AT / VELLICHOR_DROP_FOR (seconds) make the link go dead once per process,
+    // counted from the first connection: nothing is sent and every datagram is discarded for that window,
+    // the way a cable pull or a Wi-Fi drop looks from here. Unset, it never triggers.
+    static long _dropFrom = -1, _dropUntil = -1;
+    static bool DropActive()
+    {
+        if (_dropFrom < 0) return false;
+        long now = Environment.TickCount64;
+        return now >= _dropFrom && now < _dropUntil;
+    }
+    static void ArmDrop()
+    {
+        if (_dropFrom != -1) return;
+        _dropFrom = -2;   // armed once: a reconnect's new connection is left alone
+        if (int.TryParse(Environment.GetEnvironmentVariable("VELLICHOR_DROP_AT"), out var at)
+            && int.TryParse(Environment.GetEnvironmentVariable("VELLICHOR_DROP_FOR"), out var dur))
+        {
+            _dropFrom = Environment.TickCount64 + at * 1000L;
+            _dropUntil = _dropFrom + dur * 1000L;
+            Log.Always($"[drop] the link will go dead {at}s from now for {dur}s");
+        }
     }
 
     readonly IPEndPoint _mapServer;
@@ -118,7 +145,7 @@ public sealed class MapConnection : ISession
         if (!State.InZone && sockErrs > 0)
             Log.Always($"[zonein] gave up after {seq} attempts with {sockErrs} socket error(s). The route to {_mapServer} is failing, not the handshake");
         _clientId = (ushort)(seq + 1);
-        if (State.InZone) { _everZoned = true; Enqueue(BuildGameOk()); }
+        if (State.InZone) { _everZoned = true; Enqueue(BuildGameOk()); Enqueue(BuildZoneTransition()); }
         return State.InZone;
     }
 
@@ -170,6 +197,20 @@ public sealed class MapConnection : ISession
     // 0x00C gameok: 12 bytes = hdr(4) + ClientState@4(u32,=0) + DebugClientFlg@8(u32,=0).
     // validate() requires ClientState==0 && DebugClientFlg==0, so the body fields are required.
     // Triggers the server to send the full char stream (JOB_INFO 0x01b, CLISTATUS 0x061, sync 0x067...).
+    // 0x011 GP_CLI_COMMAND_ZONE_TRANSITION: the client saying it has arrived, sent once per zone-in as retail
+    // does. Two unknown bytes: the server's validator wants 2 then 0 (it logged "unknown00 not 2" when both
+    // were zero). LandSandBoat takes no action on it (retail answers with Kupowers
+    // messages), but an addon watching outgoing packets sees the same sequence the retail client sends.
+    // 0x00D netend, the matching "leaving" packet, is not sent: after a 0x00B the next datagram the server
+    // reads is the new zone's 0x00A on the incremented key, and the server ignores 0x00D anyway.
+    static byte[] BuildZoneTransition()
+    {
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x011);
+        p[4] = 2;
+        return p;
+    }
+
     static byte[] BuildGameOk()
     {
         var p = new byte[12];
@@ -257,6 +298,7 @@ public sealed class MapConnection : ISession
             catch (SocketException sx) { if (sx.SocketErrorCode != SocketError.TimedOut) Log.Always($"[recv-sockerr] {sx.SocketErrorCode} — datagram DROPPED (a lost event frame reads as a reception gap)"); continue; }
             if (Dbg) Log.Info($"    [recv] {n}B head={Convert.ToHexString(buf.AsSpan(0, Math.Min(8, n)))}");
             if (n <= PH + 16) continue;
+            if (DropActive()) continue;
             var pkt = buf[..n];
             try { HandleInbound(pkt); } catch (Exception ex) { if (Dbg) Log.Info($"    [recv-err] {ex.Message}"); }
             if (_pendingZoneChange) DoZoneChange();   // re-key + re-zone on this same thread
@@ -280,6 +322,11 @@ public sealed class MapConnection : ISession
         if (Dbg) Log.Info($"    [decrypted-ok] sid={sid} len={pkt.Length}");
         uint bits = BinaryPrimitives.ReadUInt32LittleEndian(pkt.AsSpan(pkt.Length - 20));
         var dec = _dec.Decompress(pkt.AsSpan(PH), bits);
+        // The server sends one datagram per datagram it receives, filled to about 2,500 bytes before
+        // compression (kMaxBufferSize in its map_constants.h). A full one means more is queued behind it, so
+        // the drain rate is our send rate: at the 400 ms cadence the zone-in burst took 23 s to come through,
+        // and an NPC's event started 5 s after talking to it because it was queued behind that burst.
+        if (dec.Length >= 2000) _sendSoon.Set();
 
         int off = 0;
         var ids = new List<string>();   // sub-packet boundary trace for the Dbg-gated [in sid=] line below
@@ -323,13 +370,21 @@ public sealed class MapConnection : ISession
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (_running)
         {
-            Thread.Sleep(400); // ~client cadence
+            // ~client cadence, or sooner (never closer than 100 ms) while the server has a backlog for us.
+            Thread.Sleep(100);
+            _sendSoon.WaitOne(300);
             if (!State.InZone || _zoning) continue; // don't send while unzoned or mid re-zone handshake
             // Resend 0x00C gameok for the first few in-zone cycles to beat startup ack-instability
             // (the server only flushes the queued char data once our ack is in sync). Reset on each zone.
-            if (++_gameOkCycles <= 4) Enqueue(BuildGameOk());
-            // Once the char stream has flushed, request local-player status to get SKILLS (0x062) etc.
-            if (_gameOkCycles == 3 && !_statusRequested) { _statusRequested = true; Enqueue(BuildStatusRequest()); }
+            // Counted in 400 ms cadence steps, not loop passes, so an early backlog send does not use them up.
+            long nowMs = sw.ElapsedMilliseconds;
+            if (nowMs - _lastCadenceMs >= 400)
+            {
+                _lastCadenceMs = nowMs;
+                if (++_gameOkCycles <= 4) Enqueue(BuildGameOk());
+                // Once the char stream has flushed, request local-player status to get SKILLS (0x062) etc.
+                if (_gameOkCycles == 3 && !_statusRequested) { _statusRequested = true; Enqueue(BuildStatusRequest()); }
+            }
             SendQueued((uint)sw.ElapsedMilliseconds);
         }
     }
@@ -402,6 +457,7 @@ public sealed class MapConnection : ISession
         MD5.HashData(outPkt.AsSpan(PH, payloadLen)).CopyTo(outPkt, PH + payloadLen);
         int cypher = ((payloadLen + 16) / 4) & ~1;
         _bf.EncipherBuffer(outPkt, PH, cypher * 4);
+        if (DropActive()) return;
         try { _udp.Send(outPkt); } catch { }
     }
 
@@ -419,7 +475,14 @@ public sealed class MapConnection : ISession
         BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(8), State.Y);   // -> loc.p.y (VERTICAL)
         BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(12), State.Z);  // -> loc.p.z (horizontal)
         p[20] = (byte)State.Rotation;                       // dir
-        p[21] = (byte)(State.Moving ? 0x06 : 0x04);         // flags: GroundMode(0x04) + RunMode(0x02) when moving
+        // facetarget@22 is our target's index (the server's m_TargID, its idea of what we have targeted), with
+        // TargetMode (bit 0 of the flags) set while there is one. Left at 0, the server never knew our target:
+        // GM commands that act on it answered "You must either provide a mobID or target a mob."
+        ushort targetIndex = 0;
+        try { if (State.CurrentTargetId != 0 && State.Entities.TryGetValue(State.CurrentTargetId, out var te)) targetIndex = te.Index; }
+        catch (InvalidOperationException) { }   // the entity table is written from the receive path; skip this beat
+        p[21] = (byte)((State.Moving ? 0x06 : 0x04) | (targetIndex != 0 ? 0x01 : 0x00)); // GroundMode + RunMode when moving + TargetMode
+        BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(22), targetIndex);
         return p;
     }
 

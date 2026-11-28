@@ -1,0 +1,856 @@
+{
+"0": {
+"zone": 230,
+"x": -85.554,
+"y": 1.0,
+"z": -64.554,
+"name": "Southern San d'Oria #1"
+},
+"1": {
+"zone": 230,
+"x": 44.1,
+"y": 2.0,
+"z": -34.5,
+"name": "Southern San d'Oria #2"
+},
+"2": {
+"zone": 230,
+"x": 140.5,
+"y": -2.0,
+"z": 121.0,
+"name": "Southern San d'Oria #3"
+},
+"3": {
+"zone": 231,
+"x": -178.0,
+"y": 4.0,
+"z": 71.0,
+"name": "Northern San d'Oria #1"
+},
+"4": {
+"zone": 231,
+"x": 10.0,
+"y": -0.2,
+"z": 95.0,
+"name": "Northern San d'Oria #2"
+},
+"5": {
+"zone": 231,
+"x": 70.0,
+"y": -0.2,
+"z": 10.0,
+"name": "Northern San d'Oria #3"
+},
+"6": {
+"zone": 232,
+"x": -38.0,
+"y": -4.0,
+"z": -63.0,
+"name": "Port San d'Oria #1"
+},
+"7": {
+"zone": 232,
+"x": 48.0,
+"y": -12.0,
+"z": -105.0,
+"name": "Port San d'Oria #2"
+},
+"8": {
+"zone": 232,
+"x": -6.0,
+"y": -13.0,
+"z": -150.0,
+"name": "Port San d'Oria #3"
+},
+"9": {
+"zone": 234,
+"x": 39.0,
+"y": 0.0,
+"z": -43.0,
+"name": "Bastok Mines #1"
+},
+"10": {
+"zone": 234,
+"x": 118.0,
+"y": 1.0,
+"z": -58.0,
+"name": "Bastok Mines #2"
+},
+"11": {
+"zone": 235,
+"x": -342.0,
+"y": -10.0,
+"z": -154.0,
+"name": "Bastok Markets #1"
+},
+"12": {
+"zone": 235,
+"x": -328.0,
+"y": -12.0,
+"z": -33.0,
+"name": "Bastok Markets #2"
+},
+"13": {
+"zone": 235,
+"x": -189.0,
+"y": -8.0,
+"z": 26.0,
+"name": "Bastok Markets #3"
+},
+"14": {
+"zone": 236,
+"x": 124.0,
+"y": 8.0,
+"z": 7.0,
+"name": "Port Bastok #1"
+},
+"15": {
+"zone": 236,
+"x": 42.0,
+"y": 8.5,
+"z": -244.0,
+"name": "Port Bastok #2"
+},
+"16": {
+"zone": 237,
+"x": 46.0,
+"y": -14.0,
+"z": -19.0,
+"name": "Metalworks #1"
+},
+"17": {
+"zone": 238,
+"x": -32.0,
+"y": -5.0,
+"z": 132.0,
+"name": "Windurst Waters #1"
+},
+"18": {
+"zone": 238,
+"x": 138.5,
+"y": 0.0,
+"z": -14.0,
+"name": "Windurst Waters #2"
+},
+"19": {
+"zone": 239,
+"x": -72.0,
+"y": -5.0,
+"z": 125.0,
+"name": "Windurst Walls #1"
+},
+"20": {
+"zone": 239,
+"x": -212.0,
+"y": 0.0,
+"z": -99.0,
+"name": "Windurst Walls #2"
+},
+"21": {
+"zone": 239,
+"x": 31.0,
+"y": -6.5,
+"z": -40.0,
+"name": "Windurst Walls #3"
+},
+"22": {
+"zone": 240,
+"x": -188.0,
+"y": -4.0,
+"z": 101.0,
+"name": "Port Windurst #1"
+},
+"23": {
+"zone": 240,
+"x": -207.0,
+"y": -8.0,
+"z": 210.0,
+"name": "Port Windurst #2"
+},
+"24": {
+"zone": 240,
+"x": 180.0,
+"y": -12.0,
+"z": 226.0,
+"name": "Port Windurst #3"
+},
+"25": {
+"zone": 241,
+"x": 9.0,
+"y": -2.0,
+"z": 0.0,
+"name": "Windurst Woods #1"
+},
+"26": {
+"zone": 241,
+"x": 107.0,
+"y": -5.0,
+"z": -56.0,
+"name": "Windurst Woods #2"
+},
+"27": {
+"zone": 241,
+"x": -92.0,
+"y": -5.0,
+"z": 62.0,
+"name": "Windurst Woods #3"
+},
+"28": {
+"zone": 241,
+"x": 74.0,
+"y": -7.0,
+"z": -139.0,
+"name": "Windurst Woods #4"
+},
+"29": {
+"zone": 243,
+"x": -6.0,
+"y": 3.0,
+"z": 0.0,
+"name": "Ru'Lude Gardens #1"
+},
+"30": {
+"zone": 243,
+"x": 53.0,
+"y": 9.0,
+"z": -57.0,
+"name": "Ru'Lude Gardens #2"
+},
+"31": {
+"zone": 243,
+"x": -67.0,
+"y": 6.0,
+"z": -25.0,
+"name": "Ru'Lude Gardens #3"
+},
+"32": {
+"zone": 244,
+"x": -99.0,
+"y": 0.0,
+"z": 167.0,
+"name": "Upper Jeuno #1"
+},
+"33": {
+"zone": 244,
+"x": 32.0,
+"y": -1.0,
+"z": -44.0,
+"name": "Upper Jeuno #2"
+},
+"34": {
+"zone": 244,
+"x": -52.0,
+"y": 1.0,
+"z": 16.0,
+"name": "Upper Jeuno #3"
+},
+"35": {
+"zone": 245,
+"x": -99.0,
+"y": 0.0,
+"z": -183.0,
+"name": "Lower Jeuno #1"
+},
+"36": {
+"zone": 245,
+"x": 18.0,
+"y": -1.0,
+"z": 54.0,
+"name": "Lower Jeuno #2"
+},
+"37": {
+"zone": 246,
+"x": 37.0,
+"y": 0.0,
+"z": 9.0,
+"name": "Port Jeuno #1"
+},
+"38": {
+"zone": 246,
+"x": -155.0,
+"y": -1.0,
+"z": -4.0,
+"name": "Port Jeuno #2"
+},
+"39": {
+"zone": 250,
+"x": 78.0,
+"y": -13.0,
+"z": -94.0,
+"name": "Kazham #1"
+},
+"40": {
+"zone": 249,
+"x": -13.0,
+"y": -15.0,
+"z": 87.0,
+"name": "Mhaura #1"
+},
+"41": {
+"zone": 252,
+"x": -27.0,
+"y": 0.0,
+"z": -47.0,
+"name": "Norg #1"
+},
+"42": {
+"zone": 247,
+"x": -29.0,
+"y": 0.0,
+"z": -76.0,
+"name": "Rabao #1"
+},
+"43": {
+"zone": 248,
+"x": 36.0,
+"y": -11.0,
+"z": 35.0,
+"name": "Selbina #1"
+},
+"44": {
+"zone": 256,
+"x": -84.0,
+"y": 4.0,
+"z": -32.0,
+"name": "Western Adoulin #1"
+},
+"45": {
+"zone": 257,
+"x": -51.0,
+"y": 0.0,
+"z": 59.0,
+"name": "Eastern Adoulin #1"
+},
+"46": {
+"zone": 261,
+"x": -107.0,
+"y": 3.0,
+"z": 295.0,
+"name": "Ceizak Battlegrounds #1"
+},
+"47": {
+"zone": 262,
+"x": -193.0,
+"y": -0.5,
+"z": -252.0,
+"name": "Foret de Hennetiel #1"
+},
+"48": {
+"zone": 265,
+"x": -415.0,
+"y": -63.2,
+"z": 409.0,
+"name": "Morimar Basalt Fields #1"
+},
+"49": {
+"zone": 263,
+"x": -420.0,
+"y": 0.0,
+"z": -62.0,
+"name": "Yorcia Weald #1"
+},
+"50": {
+"zone": 266,
+"x": -23.0,
+"y": 0.0,
+"z": 174.0,
+"name": "Marjami Ravine #1"
+},
+"51": {
+"zone": 267,
+"x": 210.0,
+"y": 20.299,
+"z": 315.0,
+"name": "Kamihr Drifts #1"
+},
+"52": {
+"zone": 142,
+"x": 434.0,
+"y": -40.0,
+"z": 171.0,
+"name": "Yughott Grotto #1"
+},
+"53": {
+"zone": 143,
+"x": 109.0,
+"y": -38.0,
+"z": -147.0,
+"name": "Palborough Mines #1"
+},
+"54": {
+"zone": 145,
+"x": -132.0,
+"y": -3.0,
+"z": -303.0,
+"name": "Giddeus #1"
+},
+"55": {
+"zone": 204,
+"x": 243.0,
+"y": -24.0,
+"z": 62.0,
+"name": "Fei'Yin #1"
+},
+"56": {
+"zone": 208,
+"x": -984.0,
+"y": 17.0,
+"z": -289.0,
+"name": "Quicksand Caves #1"
+},
+"57": {
+"zone": 160,
+"x": -80.0,
+"y": 46.0,
+"z": 62.0,
+"name": "Den of Rancor #1"
+},
+"58": {
+"zone": 162,
+"x": -554.0,
+"y": -70.0,
+"z": 66.0,
+"name": "Castle Zvahl Keep #1"
+},
+"59": {
+"zone": 130,
+"x": 5.0,
+"y": -42.0,
+"z": 526.0,
+"name": "Ru'Aun Gardens #1"
+},
+"60": {
+"zone": 130,
+"x": -312.0,
+"y": -42.0,
+"z": -422.0,
+"name": "Ru'Aun Gardens #3"
+},
+"61": {
+"zone": 130,
+"x": -499.0,
+"y": -42.0,
+"z": 167.0,
+"name": "Ru'Aun Gardens #2"
+},
+"62": {
+"zone": 130,
+"x": 500.0,
+"y": -42.0,
+"z": 158.0,
+"name": "Ru'Aun Gardens #4"
+},
+"63": {
+"zone": 130,
+"x": 305.0,
+"y": -42.0,
+"z": -427.0,
+"name": "Ru'Aun Gardens #5"
+},
+"64": {
+"zone": 26,
+"x": -1.0,
+"y": -28.0,
+"z": 107.0,
+"name": "Tavnazian Safehold #1"
+},
+"65": {
+"zone": 50,
+"x": -21.0,
+"y": 0.0,
+"z": -21.0,
+"name": "Aht Urhgan Whitegate #1"
+},
+"66": {
+"zone": 53,
+"x": -20.0,
+"y": 0.0,
+"z": -25.0,
+"name": "Nashmau #1"
+},
+"67": {
+"zone": 48,
+"x": 0.0,
+"y": 0.0,
+"z": 0.0,
+"name": "Al Zahbi #1 (DOESN'T CURRENTLY EXIST)"
+},
+"68": {
+"zone": 80,
+"x": -85.0,
+"y": 1.0,
+"z": -66.0,
+"name": "Southern San d'Oria [ S] #1"
+},
+"69": {
+"zone": 87,
+"x": -293.0,
+"y": -10.0,
+"z": -102.0,
+"name": "Bastok Markets [S] #1"
+},
+"70": {
+"zone": 94,
+"x": -32.0,
+"y": -5.0,
+"z": 131.0,
+"name": "Windurst Waters [S] #1"
+},
+"71": {
+"zone": 158,
+"x": -365.0,
+"y": -176.5,
+"z": -36.0,
+"name": "Upper Delkfutt's Tower #1"
+},
+"72": {
+"zone": 178,
+"x": -13.0,
+"y": 48.0,
+"z": 61.0,
+"name": "The Shrine of Ru'Avitau #1"
+},
+"73": {
+"zone": 29,
+"x": -520.0,
+"y": -18.0,
+"z": 505.0,
+"name": "Riverne - Site #B01 #1"
+},
+"74": {
+"zone": 52,
+"x": -98.0,
+"y": -10.0,
+"z": -493.0,
+"name": "Bhaflau Thickets #1"
+},
+"75": {
+"zone": 79,
+"x": -449.0,
+"y": 13.0,
+"z": -497.0,
+"name": "Caedarva Mire #1"
+},
+"76": {
+"zone": 5,
+"x": 64.0,
+"y": -196.0,
+"z": 181.0,
+"name": "Uleguerand Range #1"
+},
+"77": {
+"zone": 5,
+"x": 380.0,
+"y": 23.0,
+"z": -62.0,
+"name": "Uleguerand Range #2"
+},
+"78": {
+"zone": 5,
+"x": 424.0,
+"y": -32.0,
+"z": 221.0,
+"name": "Uleguerand Range #3"
+},
+"79": {
+"zone": 5,
+"x": 64.0,
+"y": -96.0,
+"z": 461.0,
+"name": "Uleguerand Range #4"
+},
+"80": {
+"zone": 5,
+"x": -220.0,
+"y": -1.0,
+"z": -62.0,
+"name": "Uleguerand Range #5"
+},
+"81": {
+"zone": 7,
+"x": -200.0,
+"y": -10.0,
+"z": 342.0,
+"name": "Attohwa Chasm #1"
+},
+"82": {
+"zone": 9,
+"x": -58.0,
+"y": 40.0,
+"z": 14.0,
+"name": "Pso'Xja #1"
+},
+"83": {
+"zone": 12,
+"x": 445.0,
+"y": 27.0,
+"z": -22.0,
+"name": "Newton Movalpolos #1"
+},
+"84": {
+"zone": 30,
+"x": 189.0,
+"y": 0.0,
+"z": 362.0,
+"name": "Riveren - Site #A01 #1"
+},
+"85": {
+"zone": 33,
+"x": 7.0,
+"y": 0.0,
+"z": 709.0,
+"name": "Al'Taieu #1"
+},
+"86": {
+"zone": 33,
+"x": -532.0,
+"y": 0.0,
+"z": 447.0,
+"name": "Al'Taieu #2"
+},
+"87": {
+"zone": 33,
+"x": 569.0,
+"y": 0.0,
+"z": 410.0,
+"name": "Al'Taieu #3"
+},
+"88": {
+"zone": 34,
+"x": -12.0,
+"y": 0.0,
+"z": -288.0,
+"name": "Grand Palace of Hu'Xzoi #1"
+},
+"89": {
+"zone": 35,
+"x": -426.0,
+"y": 0.0,
+"z": 368.0,
+"name": "The Garden of Ru'Hmet #1"
+},
+"90": {
+"zone": 61,
+"x": -540.844,
+"y": -4.0,
+"z": 70.809,
+"name": "Mount Zhayolm #1"
+},
+"91": {
+"zone": 113,
+"x": -303.0,
+"y": -8.0,
+"z": 526.0,
+"name": "Cape Teriggan #1"
+},
+"92": {
+"zone": 153,
+"x": 88.0,
+"y": -15.0,
+"z": -217.0,
+"name": "The Boyahda Tree #1"
+},
+"93": {
+"zone": 160,
+"x": 182.0,
+"y": 34.0,
+"z": -62.0,
+"name": "Den of Rancor #2"
+},
+"94": {
+"zone": 204,
+"x": 102.0,
+"y": 0.0,
+"z": 269.0,
+"name": "Fei'Yin #2"
+},
+"95": {
+"zone": 205,
+"x": -63.0,
+"y": 50.0,
+"z": 81.0,
+"name": "Ifrit's Cauldron #1"
+},
+"96": {
+"zone": 208,
+"x": 573.0,
+"y": 9.0,
+"z": -500.0,
+"name": "Quicksand Caves #2"
+},
+"97": {
+"zone": 230,
+"x": -165.0,
+"y": -1.0,
+"z": 12.0,
+"name": "Southern San d'Oria #4"
+},
+"98": {
+"zone": 231,
+"x": -132.0,
+"y": 12.0,
+"z": 194.0,
+"name": "Northern San d'Oria #4"
+},
+"99": {
+"zone": 234,
+"x": 87.0,
+"y": 7.0,
+"z": 1.0,
+"name": "Bastok Mines #3"
+},
+"100": {
+"zone": 235,
+"x": -192.0,
+"y": -6.0,
+"z": -69.0,
+"name": "Bastok Markets #4"
+},
+"101": {
+"zone": 236,
+"x": -127.0,
+"y": -6.0,
+"z": 8.0,
+"name": "Port Bastok #3"
+},
+"102": {
+"zone": 237,
+"x": -76.0,
+"y": 2.0,
+"z": 3.0,
+"name": "Metalworks #2"
+},
+"103": {
+"zone": 238,
+"x": 5.0,
+"y": -4.0,
+"z": -175.0,
+"name": "Windurst Waters #3"
+},
+"104": {
+"zone": 252,
+"x": -65.0,
+"y": -5.0,
+"z": 54.0,
+"name": "Norg #2"
+},
+"105": {
+"zone": 247,
+"x": -21.0,
+"y": 8.0,
+"z": 110.0,
+"name": "Rabao #2"
+},
+"106": {
+"zone": 50,
+"x": 130.0,
+"y": 0.0,
+"z": -16.0,
+"name": "Aht Urhgan Whitegate #2"
+},
+"107": {
+"zone": 50,
+"x": -108.0,
+"y": -6.0,
+"z": 108.0,
+"name": "Aht Urhgan Whitegate #3"
+},
+"108": {
+"zone": 50,
+"x": -99.0,
+"y": 0.0,
+"z": -68.0,
+"name": "Aht Urhgan Whitegate #4"
+},
+"109": {
+"zone": 256,
+"x": 32.0,
+"y": 0.0,
+"z": -164.0,
+"name": "Western Adoulin #2"
+},
+"110": {
+"zone": 257,
+"x": -51.0,
+"y": 0.0,
+"z": -96.0,
+"name": "Eastern Adoulin #2"
+},
+"111": {
+"zone": 137,
+"x": 223.0,
+"y": -13.0,
+"z": -254.0,
+"name": "Xarcabard [S] #1"
+},
+"112": {
+"zone": 281,
+"x": 5.539,
+"y": -0.434,
+"z": 8.133,
+"name": "Leafallia #1"
+},
+"113": {
+"zone": 155,
+"x": -554.0,
+"y": -70.0,
+"z": 66.0,
+"name": "Castle Zvahl Keep [S] #1"
+},
+"114": {
+"zone": 126,
+"x": -212.0,
+"y": -21.0,
+"z": 93.0,
+"name": "Qufim Island #1"
+},
+"115": {
+"zone": 169,
+"x": -257.5,
+"y": 24.0,
+"z": 82.0,
+"name": "Toraimorai Canal #1"
+},
+"116": {
+"zone": 276,
+"x": 757.0,
+"y": 120.0,
+"z": 17.5,
+"name": "Ra'Kaznar Inner Court #1"
+},
+"117": {
+"zone": 25,
+"x": -65.0,
+"y": -17.5,
+"z": 563.0,
+"name": "Misareaux Coast #1"
+},
+"118": {
+"zone": 238,
+"x": -92.0,
+"y": -2.0,
+"z": 54.0,
+"name": "Windurst Waters #4"
+},
+"119": {
+"zone": 241,
+"x": -43.5,
+"y": 0.0,
+"z": -145.0,
+"name": "Windurst Woods #5"
+},
+"120": {
+"zone": 26,
+"x": 14.0,
+"y": -9.96,
+"z": -5.0,
+"name": "Tavnazian Safehold #2"
+},
+"121": {
+"zone": 26,
+"x": 73.59,
+"y": -36.149,
+"z": 38.87,
+"name": "Tavnazian Safehold #3"
+}
+}

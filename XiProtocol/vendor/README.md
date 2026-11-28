@@ -19,4 +19,5 @@ rsync -a --delete --exclude 'HuntZones.cs' --exclude 'PartyRoles.cs' \
       --exclude 'QuestDefs.cs' --exclude 'Vendors.cs' "$SRC/Game/" Game/
 cp "$SRC/Interfaces/ISession.cs" Interfaces/
 cp "$SRC/Geometry.cs" .
+mkdir -p Navigation && cp "$SRC/Navigation/NavMesh.cs" "$SRC/Navigation/NavLinks.cs" Navigation/
 ```

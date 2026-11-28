@@ -37,13 +37,18 @@ public static class MmbDecoder
         DatCrypt.DecodeMmb(p, p.Length); // deobfuscate in place before parsing
 
         int kind = p[4];
-        int stride = kind == 2 ? 48 : 36;
-        int normalOff = kind == 2 ? 0x18 : 0x0C;
-        int uvOff = kind == 2 ? 0x28 : 0x1C;
-        // galkareeve's DrawMMB draws EVERY model as a triangle strip (unconditional
-        // D3DPT_TRIANGLESTRIP). Treating a strip mesh as a list generates giant spurious
-        // triangles across the mesh — so always strip, matching the reference renderer.
-        const bool strip = true;
+        // Bit 1 of the kind selects the 48-byte vertex, which carries a wind offset at 0x0C (GordianXI ZoneWind); bit 0
+        // is the strip. Kind 3 is both, so the layout goes by the bit, not by kind == 2.
+        bool wide = (kind & 2) != 0;
+        int stride = wide ? 48 : 36;
+        int normalOff = wide ? 0x18 : 0x0C;
+        int uvOff = wide ? 0x28 : 0x1C;
+        // The baked colour, a D3DCOLOR (bytes B, G, R, A): just before the UV in both layouts.
+        int colorOff = wide ? 0x24 : 0x18;
+        // Kind 1 is a triangle strip, kinds 0 and 2 a triangle list. `probe mmbscan` over every zone: the index
+        // count is a multiple of three in every kind 0 and 2 model checked (1,365) and in a third of kind 1 (chance),
+        // where 97% of kind 1 carry strip stitches. Stripping a list draws a fan of spurious triangles.
+        bool strip = kind is 1 or 3;
         model = new MmbModel { MmbId = Bin.Name(p, 0x10, 16), Meshes = meshes };
 
         // Block-walk matches galkareeve's DrawMMB: skip the offset table by its SIZE (its
@@ -81,9 +86,15 @@ public static class MmbDecoder
                 var pos = new float[vertexCount * 3];
                 var nrm = new float[vertexCount * 3];
                 var uv = new float[vertexCount * 2];
+                var col = new float[vertexCount * 3];
+                var alpha = new float[vertexCount];
                 for (int v = 0; v < vertexCount; v++)
                 {
                     int vo = vStart + v * stride;
+                    alpha[v] = p[vo + colorOff + 3] / 255f;
+                    col[v * 3] = p[vo + colorOff + 2] / 255f;
+                    col[v * 3 + 1] = p[vo + colorOff + 1] / 255f;
+                    col[v * 3 + 2] = p[vo + colorOff] / 255f;
                     pos[v * 3] = Bin.F32(p, vo);
                     pos[v * 3 + 1] = Bin.F32(p, vo + 4);
                     pos[v * 3 + 2] = Bin.F32(p, vo + 8);
@@ -99,8 +110,12 @@ public static class MmbDecoder
                     Positions = pos,
                     Normals = nrm,
                     Uvs = uv,
+                    Colors = col,
+                    Alphas = alpha,
                     Indices = ToTriangles(p, idxStart, indexCount, strip),
                     TextureId = texId,
+                    Blending = Bin.U16(p, mp + 0x12),
+                    UsesAlpha = model.MmbId.StartsWith('_') || (Bin.U16(p, mp + 0x12) & 0x8000) != 0,
                 });
 
                 mp = 4 * ((idxEnd + 3) / 4); // next model, 4-byte aligned

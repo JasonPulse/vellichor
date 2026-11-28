@@ -1,0 +1,688 @@
+{
+"0": {
+"zone": 100,
+"x": -451.4,
+"y": -19.75,
+"z": -218.0,
+"name": "Survival Guide"
+},
+"1": {
+"zone": 103,
+"x": 137.9,
+"y": -7.5,
+"z": 97.0,
+"name": "Survival Guide"
+},
+"2": {
+"zone": 104,
+"x": 62.99,
+"y": 0.0,
+"z": -12.75,
+"name": "Survival Guide"
+},
+"3": {
+"zone": 106,
+"x": -581.84,
+"y": 40.0,
+"z": 53.14,
+"name": "Survival Guide"
+},
+"4": {
+"zone": 109,
+"x": 466.06,
+"y": 24.0,
+"z": 410.91,
+"name": "Survival Guide"
+},
+"5": {
+"zone": 115,
+"x": -14.75,
+"y": -12.0,
+"z": 315.75,
+"name": "Survival Guide"
+},
+"6": {
+"zone": 118,
+"x": -485.74,
+"y": -32.0,
+"z": 47.32,
+"name": "Survival Guide"
+},
+"7": {
+"zone": 111,
+"x": -28.92,
+"y": -59.0,
+"z": -124.07,
+"name": "Survival Guide"
+},
+"8": {
+"zone": 112,
+"x": 203.98,
+"y": -24.27,
+"z": -204.31,
+"name": "Survival Guide"
+},
+"9": {
+"zone": 126,
+"x": -251.98,
+"y": -19.96,
+"z": 298.21,
+"name": "Survival Guide"
+},
+"10": {
+"zone": 119,
+"x": -297.76,
+"y": 17.0,
+"z": 422.22,
+"name": "Survival Guide"
+},
+"11": {
+"zone": 121,
+"x": -44.98,
+"y": 0.27,
+"z": -149.86,
+"name": "Survival Guide"
+},
+"12": {
+"zone": 114,
+"x": -258.88,
+"y": 8.6,
+"z": -265.0,
+"name": "Survival Guide"
+},
+"13": {
+"zone": 113,
+"x": -186.67,
+"y": 7.9,
+"z": -67.0,
+"name": "Survival Guide"
+},
+"14": {
+"zone": 123,
+"x": -239.51,
+"y": 0.0,
+"z": -402.77,
+"name": "Survival Guide"
+},
+"15": {
+"zone": 124,
+"x": 197.82,
+"y": 0.0,
+"z": -81.82,
+"name": "Survival Guide"
+},
+"16": {
+"zone": 24,
+"x": -554.0,
+"y": -6.2,
+"z": -57.11,
+"name": "Survival Guide"
+},
+"17": {
+"zone": 130,
+"x": 12.99,
+"y": -54.16,
+"z": -594.21,
+"name": "Survival Guide"
+},
+"18": {
+"zone": 11,
+"x": -260.78,
+"y": 8.0,
+"z": -54.0,
+"name": "Survival Guide"
+},
+"19": {
+"zone": 167,
+"x": -12.88,
+"y": 0.1,
+"z": 25.45,
+"name": "Survival Guide"
+},
+"20": {
+"zone": 169,
+"x": -308.25,
+"y": 15.0,
+"z": 260.78,
+"name": "Survival Guide"
+},
+"21": {
+"zone": 195,
+"x": 419.21,
+"y": -52.25,
+"z": -99.5,
+"name": "Survival Guide"
+},
+"22": {
+"zone": 197,
+"x": 364.0,
+"y": -32.2,
+"z": -22.03,
+"name": "Survival Guide"
+},
+"23": {
+"zone": 200,
+"x": -381.75,
+"y": -6.0,
+"z": 363.5,
+"name": "Survival Guide"
+},
+"24": {
+"zone": 231,
+"x": -175.21,
+"y": -4.0,
+"z": 80.0,
+"name": "Survival Guide"
+},
+"25": {
+"zone": 234,
+"x": 18.82,
+"y": 0.0,
+"z": -115.0,
+"name": "Survival Guide"
+},
+"26": {
+"zone": 240,
+"x": -220.0,
+"y": -8.09,
+"z": 180.15,
+"name": "Survival Guide"
+},
+"27": {
+"zone": 243,
+"x": 44.25,
+"y": 10.0,
+"z": -69.0,
+"name": "Survival Guide"
+},
+"28": {
+"zone": 102,
+"x": 774.35,
+"y": 29.0,
+"z": -18.57,
+"name": "Survival Guide"
+},
+"29": {
+"zone": 105,
+"x": -67.0,
+"y": -1.7,
+"z": 448.25,
+"name": "Survival Guide"
+},
+"30": {
+"zone": 108,
+"x": -223.0,
+"y": 71.07,
+"z": 828.0,
+"name": "Survival Guide"
+},
+"31": {
+"zone": 110,
+"x": -227.97,
+"y": 4.54,
+"z": 386.94,
+"name": "Survival Guide"
+},
+"32": {
+"zone": 117,
+"x": -160.0,
+"y": 47.25,
+"z": 647.11,
+"name": "Survival Guide"
+},
+"33": {
+"zone": 120,
+"x": 344.83,
+"y": 6.22,
+"z": -255.3,
+"name": "Survival Guide"
+},
+"34": {
+"zone": 141,
+"x": -142.24,
+"y": -19.93,
+"z": 7.75,
+"name": "Survival Guide"
+},
+"35": {
+"zone": 147,
+"x": -263.99,
+"y": 1.59,
+"z": 105.86,
+"name": "Survival Guide"
+},
+"36": {
+"zone": 149,
+"x": 221.75,
+"y": -1.0,
+"z": -10.0,
+"name": "Survival Guide"
+},
+"37": {
+"zone": 151,
+"x": -221.0,
+"y": 0.25,
+"z": -14.25,
+"name": "Survival Guide"
+},
+"38": {
+"zone": 161,
+"x": 372.0,
+"y": -12.05,
+"z": -23.85,
+"name": "Survival Guide"
+},
+"39": {
+"zone": 166,
+"x": -145.24,
+"y": 4.37,
+"z": -298.79,
+"name": "Survival Guide"
+},
+"40": {
+"zone": 184,
+"x": 462.73,
+"y": 0.0,
+"z": -51.0,
+"name": "Survival Guide"
+},
+"41": {
+"zone": 190,
+"x": -120.23,
+"y": 0.0,
+"z": 248.57,
+"name": "Survival Guide"
+},
+"42": {
+"zone": 191,
+"x": -23.16,
+"y": 0.35,
+"z": 0.15,
+"name": "Survival Guide"
+},
+"43": {
+"zone": 192,
+"x": 452.94,
+"y": -8.0,
+"z": 181.07,
+"name": "Survival Guide"
+},
+"44": {
+"zone": 193,
+"x": -102.91,
+"y": 0.1,
+"z": 632.9,
+"name": "Survival Guide"
+},
+"45": {
+"zone": 196,
+"x": 59.91,
+"y": -67.93,
+"z": -267.18,
+"name": "Survival Guide"
+},
+"46": {
+"zone": 198,
+"x": -338.99,
+"y": -12.21,
+"z": -179.0,
+"name": "Survival Guide"
+},
+"47": {
+"zone": 122,
+"x": 13.75,
+"y": -28.25,
+"z": 54.04,
+"name": "Survival Guide"
+},
+"48": {
+"zone": 125,
+"x": 419.33,
+"y": -3.12,
+"z": 11.68,
+"name": "Survival Guide"
+},
+"49": {
+"zone": 159,
+"x": 60.01,
+"y": -8.0,
+"z": 58.19,
+"name": "Survival Guide"
+},
+"50": {
+"zone": 173,
+"x": -463.82,
+"y": -10.08,
+"z": -22.2,
+"name": "Survival Guide"
+},
+"51": {
+"zone": 174,
+"x": -16.84,
+"y": -20.47,
+"z": -237.0,
+"name": "Survival Guide"
+},
+"52": {
+"zone": 176,
+"x": 223.97,
+"y": -23.71,
+"z": 334.99,
+"name": "Survival Guide"
+},
+"53": {
+"zone": 212,
+"x": 296.68,
+"y": -40.42,
+"z": 64.68,
+"name": "Survival Guide"
+},
+"54": {
+"zone": 213,
+"x": -62.3,
+"y": -20.1,
+"z": -280.69,
+"name": "Survival Guide"
+},
+"55": {
+"zone": 2,
+"x": 224.99,
+"y": -2.0,
+"z": -529.26,
+"name": "Survival Guide"
+},
+"56": {
+"zone": 4,
+"x": 493.72,
+"y": -3.04,
+"z": 728.05,
+"name": "Survival Guide"
+},
+"57": {
+"zone": 25,
+"x": -60.98,
+"y": -29.96,
+"z": 262.22,
+"name": "Survival Guide"
+},
+"58": {
+"zone": 27,
+"x": 253.18,
+"y": 0.0,
+"z": -266.02,
+"name": "Survival Guide"
+},
+"59": {
+"zone": 28,
+"x": -219.99,
+"y": -12.0,
+"z": 58.27,
+"name": "Survival Guide"
+},
+"60": {
+"zone": 51,
+"x": -838.97,
+"y": -20.0,
+"z": 99.19,
+"name": "Survival Guide"
+},
+"61": {
+"zone": 65,
+"x": 217.16,
+"y": -23.84,
+"z": -103.14,
+"name": "Survival Guide"
+},
+"62": {
+"zone": 68,
+"x": 5.0,
+"y": 20.67,
+"z": -89.98,
+"name": "Survival Guide"
+},
+"63": {
+"zone": 81,
+"x": 662.02,
+"y": -18.96,
+"z": -595.91,
+"name": "Survival Guide"
+},
+"64": {
+"zone": 82,
+"x": -193.97,
+"y": -7.75,
+"z": -493.8,
+"name": "Survival Guide"
+},
+"65": {
+"zone": 83,
+"x": -521.01,
+"y": -32.36,
+"z": 205.91,
+"name": "Survival Guide"
+},
+"66": {
+"zone": 84,
+"x": -404.0,
+"y": -16.02,
+"z": -164.28,
+"name": "Survival Guide"
+},
+"67": {
+"zone": 88,
+"x": -289.0,
+"y": 38.64,
+"z": 531.99,
+"name": "Survival Guide"
+},
+"68": {
+"zone": 89,
+"x": 794.0,
+"y": 71.48,
+"z": 773.16,
+"name": "Survival Guide"
+},
+"69": {
+"zone": 90,
+"x": 547.8,
+"y": 25.0,
+"z": -341.0,
+"name": "Survival Guide"
+},
+"70": {
+"zone": 91,
+"x": -38.0,
+"y": 0.5,
+"z": -866.97,
+"name": "Survival Guide"
+},
+"71": {
+"zone": 95,
+"x": 83.0,
+"y": -24.65,
+"z": 566.09,
+"name": "Survival Guide"
+},
+"72": {
+"zone": 96,
+"x": 125.37,
+"y": -20.91,
+"z": 605.38,
+"name": "Survival Guide"
+},
+"73": {
+"zone": 97,
+"x": 732.9,
+"y": -33.5,
+"z": -10.0,
+"name": "Survival Guide"
+},
+"74": {
+"zone": 98,
+"x": 475.97,
+"y": -8.04,
+"z": -438.29,
+"name": "Survival Guide"
+},
+"75": {
+"zone": 136,
+"x": -144.01,
+"y": -80.13,
+"z": 232.59,
+"name": "Survival Guide"
+},
+"76": {
+"zone": 138,
+"x": 372.0,
+"y": -12.05,
+"z": -23.78,
+"name": "Survival Guide"
+},
+"77": {
+"zone": 164,
+"x": -301.8,
+"y": -6.08,
+"z": 127.37,
+"name": "Survival Guide"
+},
+"78": {
+"zone": 171,
+"x": 363.99,
+"y": -32.2,
+"z": -22.07,
+"name": "Survival Guide"
+},
+"79": {
+"zone": 175,
+"x": 419.29,
+"y": -52.25,
+"z": -99.41,
+"name": "Survival Guide"
+},
+"80": {
+"zone": 250,
+"x": -41.21,
+"y": -10.0,
+"z": -93.0,
+"name": "Survival Guide"
+},
+"81": {
+"zone": 252,
+"x": -13.84,
+"y": 1.1,
+"z": -33.14,
+"name": "Survival Guide"
+},
+"82": {
+"zone": 247,
+"x": -3.41,
+"y": -2.7,
+"z": -93.6,
+"name": "Survival Guide"
+},
+"83": {
+"zone": 26,
+"x": -4.99,
+"y": -28.08,
+"z": 103.1,
+"name": "Survival Guide"
+},
+"84": {
+"zone": 50,
+"x": 133.13,
+"y": 0.0,
+"z": 16.17,
+"name": "Survival Guide"
+},
+"85": {
+"zone": 53,
+"x": -18.8,
+"y": 0.0,
+"z": -33.01,
+"name": "Survival Guide"
+},
+"86": {
+"zone": 80,
+"x": 82.02,
+"y": 1.0,
+"z": -66.79,
+"name": "Survival Guide"
+},
+"87": {
+"zone": 87,
+"x": -246.17,
+"y": 0.0,
+"z": 94.13,
+"name": "Survival Guide"
+},
+"88": {
+"zone": 94,
+"x": -57.08,
+"y": -5.71,
+"z": 215.99,
+"name": "Survival Guide"
+},
+"89": {
+"zone": 79,
+"x": -660.0,
+"y": -13.36,
+"z": 342.78,
+"name": "Survival Guide"
+},
+"90": {
+"zone": 54,
+"x": 475.97,
+"y": -15.64,
+"z": -20.0,
+"name": "Survival Guide"
+},
+"91": {
+"zone": 62,
+"x": 503.23,
+"y": -0.17,
+"z": 241.76,
+"name": "Survival Guide"
+},
+"92": {
+"zone": 127,
+"x": 337.41,
+"y": 26.63,
+"z": -73.95,
+"name": "Survival Guide"
+},
+"93": {
+"zone": 154,
+"x": -60.33,
+"y": -1.17,
+"z": -33.69,
+"name": "Survival Guide"
+},
+"94": {
+"zone": 128,
+"x": -163.3,
+"y": -8.29,
+"z": 23.04,
+"name": "Survival Guide"
+},
+"95": {
+"zone": 205,
+"x": 89.0,
+"y": 0.32,
+"z": -298.11,
+"name": "Survival Guide"
+},
+"96": {
+"zone": 172,
+"x": -10.05,
+"y": 0.0,
+"z": 5.81,
+"name": "Survival Guide"
+},
+"97": {
+"zone": 257,
+"x": -53.5,
+"y": 0.15,
+"z": -116.93,
+"name": "Survival Guide"
+}
+}

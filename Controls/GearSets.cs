@@ -8,9 +8,9 @@ namespace Vellichor.Controls;
 public static class GearSets
 {
     private const string Path = "user://gearsets.cfg";
-    public const int Count = 10;
+    public const int Count = 200;   // retail's Equip. Set count
 
-    private static readonly ushort[]?[] Sets = new ushort[]?[Count + 1]; // 1..10 used
+    private static readonly ushort[]?[] Sets = new ushort[]?[Count + 1]; // 1..Count used
     private static bool _loaded;
 
     public static bool Has(int n) => n >= 1 && n <= Count && Sets[n] is { } s && System.Array.Exists(s, id => id != 0);

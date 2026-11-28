@@ -40,9 +40,29 @@ public static class ImgDecoder
 
         if (dxt1 || dxt3) DecodeDxt(p, w, h, rgba, dxt3);
         else if ((uint)Bin.U32(p, 0x1D) == 0x200001) DecodeDirect32(p, w, h, rgba);
-        else DecodePaletted(p, w, h, rgba);
+        else { DecodePaletted(p, w, h, rgba); FlipRows(w, h, rgba); }
 
         return new ImgTexture { Id = id, Width = w, Height = h, Rgba = rgba };
+    }
+
+    /// Turn a bottom-up image the right way up, in place.
+    ///
+    /// The paletted images are stored bottom-up, like the Windows bitmap their header is borrowed
+    /// from, where the DXT ones are top-down. Nothing in the header says so: both report a positive
+    /// height. The map art is what proved it, being the only paletted image whose correct orientation
+    /// is unmistakable. The base game's maps are paletted and the expansions' are DXT3, and decoding
+    /// both the same way put the lettering on one of them upside down.
+    private static void FlipRows(int w, int h, byte[] rgba)
+    {
+        int stride = w * 4;
+        var tmp = new byte[stride];
+        for (int y = 0; y < h / 2; y++)
+        {
+            int top = y * stride, bottom = (h - 1 - y) * stride;
+            System.Array.Copy(rgba, top, tmp, 0, stride);
+            System.Array.Copy(rgba, bottom, rgba, top, stride);
+            System.Array.Copy(tmp, 0, rgba, bottom, stride);
+        }
     }
 
     // 8-bit paletted; palette entries 32-bit (BGRA, alpha 0..0x80) or 16-bit (A1 B5 G5 R5).

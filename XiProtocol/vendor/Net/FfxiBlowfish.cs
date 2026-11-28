@@ -95,9 +95,12 @@ public sealed class FfxiBlowfish
     }
 
     /// Decipher uint32 pairs (LE) starting at byteOffset, CypherSize=(len/4)&~1 (matches server).
-    public void DecipherBuffer(byte[] buf, int byteOffset)
+    public void DecipherBuffer(byte[] buf, int byteOffset) => DecipherBuffer(buf, byteOffset, buf.Length - byteOffset);
+
+    /// Decipher whole 8-byte blocks within byteLen bytes from byteOffset, the extent EncipherBuffer covers.
+    public void DecipherBuffer(byte[] buf, int byteOffset, int byteLen)
     {
-        int tmp = (buf.Length - byteOffset) / 4; tmp -= tmp % 2;
+        int tmp = byteLen / 4; tmp -= tmp % 2;
         for (int j = 0; j < tmp; j += 2)
         {
             int o = byteOffset + j * 4;

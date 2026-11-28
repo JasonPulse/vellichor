@@ -15,7 +15,7 @@ public static class PacketParsers
     // the LSB of the byte at (bitOffset>>3). So field bit 0 is at the LOWEST bit of the lowest byte and fields fill
     // upward across bytes. (My first version read MSB-first, which bit-reversed every field — actor/target IDs were
     // garbage so nothing ever matched our id and the attacker count stayed 0.) Advances bitOff by n.
-    static ulong BitsBE(ReadOnlySpan<byte> b, ref int bitOff, int n)
+    internal static ulong BitsBE(ReadOnlySpan<byte> b, ref int bitOff, int n)
     {
         ulong v = 0;
         for (int i = 0; i < n; i++)
@@ -34,15 +34,22 @@ public static class PacketParsers
     // multi-target packets so later target ids stay aligned.
     static void Battle2(ReadOnlySpan<byte> b, WorldState w)
     {
-        int bit = 8 * 5;                                   // skip 4-byte header + worksize byte
-        uint actor = (uint)BitsBE(b, ref bit, 32);          // m_uID (caster/actor)
-        int trgSum = (int)BitsBE(b, ref bit, 6);            // target count
-        BitsBE(b, ref bit, 4);                              // res_sum (always 0)
-        int cmdNo = (int)BitsBE(b, ref bit, 4);             // cmd_no (action type: 1 melee, 3 WS, 4 magic, ...)
+        var act = ActionPacket.Decode(b);
+        uint actor = act.Actor;
+        int cmdNo = act.Category;                           // cmd_no (action type: 1 melee, 3 WS, 4 magic, ...)
         // cmd_arg is the thing being used: the spell id for a cast, the ability/weaponskill id otherwise.
-        // The renderer needs it to pick an element for the effect, so it is no longer discarded.
-        uint cmdArg = (uint)BitsBE(b, ref bit, 32);
-        BitsBE(b, ref bit, 32);                             // info (recast)
+        // The renderer needs it to pick an element for the effect.
+        uint cmdArg = act.CommandArg;
+        // A start names its scheduler outright: cmd_arg is a FourCC (enums/four_cc.h). A cast (category 8) carries
+        // the spell's, "cabk" for black magic and on by magic group (CSpell::getFourCC); a weapon or monster skill
+        // readying (7) "cate", an item (9) "cait", a ranged attack (12) "calg"; an interrupt carries its own ("spbk",
+        // "spte"). Queued for the renderer like the server's 0x038 runs.
+        if (cmdNo is 7 or 8 or 9 or 12 && cmdArg != 0)
+        {
+            var cc = System.BitConverter.GetBytes(cmdArg);
+            if (System.Array.TrueForAll(cc, c => c is >= 0x20 and < 0x7F))
+                w.SchedulerRuns.Enqueue((actor, System.Text.Encoding.ASCII.GetString(cc), false));
+        }
 
         // An actor is hostile-to-us if it's a known MOB (not us, not a PC/party member). Friendly actions
         // (our own swings, the WHM's cures targeting us) are thereby excluded from the attacker set.
@@ -50,20 +57,15 @@ public static class PacketParsers
             && !w.PartyMembers.ContainsKey(actor)
             && (!w.Entities.TryGetValue(actor, out var ae) || ae.IsMob || !ae.TypeKnown);
 
-        for (int t = 0; t < trgSum && t < 15; t++)
+        foreach (var target in act.Targets)
         {
-            uint tgt = (uint)BitsBE(b, ref bit, 32);
-            int resultSum = (int)BitsBE(b, ref bit, 4);
+            uint tgt = target.Id;
             // Record: a hostile actor that just acted on us or a party member is ATTACKING that target.
             if (actorHostile && (tgt == w.MyId || w.PartyMembers.ContainsKey(tgt)))
                 w.Attackers[actor] = (tgt, w.NowMs);
-            for (int r = 0; r < resultSum && r < 8; r++)
+            foreach (var r in target.Actions)
             {
-                // Core result = 85 bits: miss(3) kind(2) sub_kind(12) info(5) scale(5) value(17) message(10) bit(31).
-                BitsBE(b, ref bit, 3 + 2 + 12 + 5 + 5);
-                int value = (int)BitsBE(b, ref bit, 17);
-                int message = (int)BitsBE(b, ref bit, 10);
-                BitsBE(b, ref bit, 31);
+                int value = r.Param, message = r.Message;
                 // CONFIRMED EFFECTS, not decisions (user rule: a "Cure" log is a decision; the landed heal is
                 // this packet). msg 7 = MAGIC_RECOVERS_HP (<target> recovers <value> HP). Recorded so healers
                 // can verify their cast actually landed; logged only for us/party (mob self-heals are noise).
@@ -72,14 +74,42 @@ public static class PacketParsers
                     w.LastHeal = (actor, tgt, value, w.NowMs);
                     if (actor == w.MyId || w.PartyMembers.ContainsKey(actor) || tgt == w.MyId || w.PartyMembers.ContainsKey(tgt))
                         Log.Info($"[land] heal 0x{actor:X} -> 0x{tgt:X} +{value}HP");
-                    w.AddCombatFx(tgt, value, 1, w.NowMs, actor, cmdNo, cmdArg);   // floating heal (green) — client feedback
+                    w.AddCombatFx(tgt, value, 1, w.NowMs, actor, cmdNo, cmdArg, message, r);   // floating heal (green) — client feedback
                 }
                 else if (value > 0)
                 {
-                    w.AddCombatFx(tgt, value, 0, w.NowMs, actor, cmdNo, cmdArg);   // floating damage (white/red) — client feedback
+                    w.AddCombatFx(tgt, value, 0, w.NowMs, actor, cmdNo, cmdArg, message, r);   // floating damage (white/red) — client feedback
                 }
-                if (BitsBE(b, ref bit, 1) != 0) BitsBE(b, ref bit, 6 + 4 + 17 + 10);   // proc block
-                if (BitsBE(b, ref bit, 1) != 0) BitsBE(b, ref bit, 6 + 4 + 14 + 10);   // reaction block
+                else if (cmdNo is 1 or 2)
+                {
+                    // A melee or ranged round that missed, was dodged or did 0 damage made no event, so the
+                    // attacker never swung (a provoked Savanna Rarab attacked four times and stood idle in the
+                    // frame capture) and no "miss" floated. Misses and dodges are kind 2; a 0-damage hit is kind 0.
+                    byte k = message is 15 or 63 or 32 or 354 ? (byte)2 : (byte)0;
+                    w.AddCombatFx(tgt, 0, k, w.NowMs, actor, cmdNo, cmdArg, message, r);
+                }
+                else if (cmdNo is 4 or 5 or 6 or 14 or 15)
+                {
+                    // A spell, item or ability with no number (Provoke, Silent Oil): kind 3, no floating text, so the
+                    // renderer still plays the action's own effect on the target, and an item's finish ends its use.
+                    w.AddCombatFx(tgt, 0, 3, w.NowMs, actor, cmdNo, cmdArg, message, r);
+                }
+                // The battle log line for this result, in the slots the combat table reads: the spell or
+                // ability id in slot 0, this result's number in slot 1.
+                // A "begins" action (7 ability or weapon skill, 8 magic, 9 item) carries a begin/interrupt code in
+                // cmd_arg and the thing being used in the result's param, so that is what names it.
+                int what = cmdNo is 7 or 8 or 9 ? value : (int)cmdArg;
+                if (message != 0)
+                    w.AddZoneMessage(new ZoneMessage(actor, 0, (ushort)message, 0, new[] { what, value, 0, 0 },
+                                                     Table: MessageTable.Battle, Target: tgt, Category: cmdNo));
+                // Added effect and spikes carry a line of their own. Spikes hurt the attacker, so that line is
+                // about the target acting back on the actor.
+                if (r.HasAddEffect && r.AddEffectMessage != 0)
+                    w.AddZoneMessage(new ZoneMessage(actor, 0, (ushort)r.AddEffectMessage, 0, new[] { (int)cmdArg, r.AddEffectParam, 0, 0 },
+                                                     Table: MessageTable.Battle, Target: tgt, Category: cmdNo));
+                if (r.HasSpikeEffect && r.SpikeEffectMessage != 0)
+                    w.AddZoneMessage(new ZoneMessage(tgt, 0, (ushort)r.SpikeEffectMessage, 0, new[] { (int)cmdArg, r.SpikeEffectParam, 0, 0 },
+                                                     Table: MessageTable.Battle, Target: actor, Category: cmdNo));
             }
         }
     }
@@ -127,14 +157,68 @@ public static class PacketParsers
             // Message-by-number. Four opcodes, one job: the server names a line in the zone's dialog DAT
             // and the client renders it. 0x036, 0x027 and 0x043 share the leading layout (UniqueNo@4,
             // ActIndex@8, MesNum@10, Type@12); 0x02A puts four numeric params in front of them instead.
-            case 0x036: case 0x027: case 0x043: TalkNum(sub, w, paramsFirst: false); break;
+            case 0x036: case 0x043: TalkNum(sub, w, paramsFirst: false); break;
+            case 0x027: TalkNumWork2(sub, w); break;     // GP_SERV_COMMAND_TALKNUMWORK2: numbers and names too
             case 0x02A: TalkNum(sub, w, paramsFirst: true); break;
+            case 0x044: ExtendedJob(sub, w); break;
+            // 0x038 GP_SERV_COMMAND_SCHEDULOR: run the named scheduler (FourCC@12) on an entity: UniqueNoCas@4,
+            // UniqueNoTar@8, ActIndexCast@16, ActIndexTar@18. Recorded per caster; "kesu" hides an entity
+            // and "deru" shows it again (scripts/enum/animation_string.lua).
+            case 0x038:
+                if (sub.Length >= 16)
+                {
+                    uint caster = U32(sub, 4);
+                    string sched = System.Text.Encoding.ASCII.GetString(sub.Slice(12, 4)).TrimEnd('\0');
+                    w.EntityScheduler[caster] = sched;
+                    w.SchedulerRuns.Enqueue((caster, sched, false));
+                    if (sched == "kesu") w.HiddenEntities[caster] = 1;
+                    else if (sched == "deru") w.HiddenEntities.TryRemove(caster, out _);
+                    Log.Info($"[sched] 0x{caster:X} runs '{sched}'");
+                }
+                break;   // GP_SERV_COMMAND_EXTENDED_JOB (PUP automaton, BLU set spells)
+            // 0x039 GP_SERV_COMMAND_MAPSCHEDULOR: a map (environment) scheduler, FourCC@12, on an entity:
+            // UniqueNoCas@4, UniqueNoTar@8, ActIndexCast@16, ActIndexTar@18. The server's only sender is
+            // SendEntityVisualPacket (the Dangruf Wadi geysers). Recorded per caster like 0x038.
+            case 0x039:
+                if (sub.Length >= 16)
+                {
+                    uint caster = U32(sub, 4);
+                    string sched = System.Text.Encoding.ASCII.GetString(sub.Slice(12, 4)).TrimEnd('\0');
+                    w.EntityScheduler[caster] = sched;
+                    w.SchedulerRuns.Enqueue((caster, sched, true));
+                    Log.Info($"[sched] map 0x{caster:X} runs '{sched}'");
+                }
+                break;
+            // 0x03A GP_SERV_COMMAND_MAGICSCHEDULOR: UniqueNoCas@4, UniqueNoTar@8, ActIndexCast@12,
+            // ActIndexTar@14, fileNum@16, type@18 (0 spell, 1 item, 2 ability, 6 weapon skill, 9 monster
+            // skill, others event and banner animations). The server sends it from scripts through
+            // entity:independentAnimation(target, animId, mode), e.g. 251 mode 4 for little hearts. Queued for the renderer.
+            case 0x03A:
+                if (sub.Length >= 19)
+                {
+                    w.MagicRuns.Enqueue((U32(sub, 4), U32(sub, 8), U16(sub, 16), sub[18]));
+                    Log.Info($"[sched] magic 0x{U32(sub, 4):X} -> 0x{U32(sub, 8):X} file {U16(sub, 16)} type {sub[18]}");
+                }
+                break;
             // The other two message-by-number packets, and between them the most common thing the server
             // says to a player: 0x009 MESSAGE has 58 call sites in the server and 0x053 SYSTEMMES has 27.
             // Both number into the GLOBAL system table rather than the zone's dialog bank.
             case 0x009: SystemMessage(sub, w, numbered: false); break;
             case 0x053: SystemMessage(sub, w, numbered: true); break;
             case 0x02D: BattleMessage2(sub, w); break;    // GP_SERV_COMMAND_BATTLE_MESSAGE2
+            case 0x02F:                                    // GP_SERV_COMMAND_DIG: TarUniqueNo@4 starts a dig animation
+                if (sub.Length >= 8) { w.DigEntity = U32(sub, 4); w.DigSerial++; Log.Info($"[dig] 0x{w.DigEntity:X} digs"); }
+                break;
+            // GP_SERV_COMMAND_EFFECT: a synthesis starts. UniqueNo@4, ActIndex@8, EffectNum i16@10 (the crystal),
+            // Type i8@12 (the result), Status i8@13 (the crafter's animation), Timer u16@14.
+            case 0x030:
+                if (sub.Length >= 14)
+                {
+                    w.SynthEntity = U32(sub, 4); w.SynthEffect = (short)U16(sub, 10);
+                    w.SynthSerial++;
+                    Log.Info($"[synth] 0x{w.SynthEntity:X} starts a synth, effect 0x{w.SynthEffect:X2} result {(sbyte)sub[12]}");
+                }
+                break;
             case 0x01C: ItemMax(sub, w); break;           // GP_SERV_COMMAND_ITEM_MAX (per-bag capacity)
             case 0x0AC: CommandData(sub, w); break;       // GP_SERV_COMMAND_COMMAND_DATA (what we KNOW)
             case 0x051: GrapList(sub, w); break;          // GP_SERV_COMMAND_GRAP_LIST (our look changed)
@@ -144,6 +228,11 @@ public static class PacketParsers
             case 0x076: GroupEffects(sub, w); break;      // GP_SERV_COMMAND_GROUP_EFFECTS (party buffs)
             case 0x113: case 0x118: Currencies(sub, w, id); break;  // the two currency blocks
             case 0x111: RoeActiveLog(sub, w); break;      // GP_SERV_COMMAND_ROE_ACTIVELOG (active objectives)
+            case 0x112:                                   // GP_SERV_COMMAND_ROE_LOG: Data[128]@4, Offset u16@132
+                // One 1024-record page of the completion bitmap (record n is bit n % 8 of byte n / 8).
+                if (sub.Length >= 134 && U16(sub, 132) is ushort page && page < 4)
+                { sub.Slice(4, 128).CopyTo(w.RoeCompleteBits.AsSpan(page * 128)); w.RoeCompleteKnown = true; }
+                break;
             case 0x0CA: InspectMessage(sub, w); break;    // GP_SERV_COMMAND_INSPECT_MESSAGE (/check line)
             case 0x0C8: GroupTable(sub, w); break;        // GP_SERV_COMMAND_GROUP_TBL (the alliance roster)
             case 0x00B:                                   // GP_SERV_COMMAND_LOGOUT
@@ -153,16 +242,15 @@ public static class PacketParsers
                 BazaarEvent(sub, w, id); break;           // the player-bazaar replies
             case 0x083: GuildList(sub, w, w.GuildSells); break;   // what the guild SELLS
             case 0x085: GuildList(sub, w, w.GuildBuys); break;    // what the guild BUYS
+            case 0x082: GuildTrade(sub, w, bought: true); break;  // guild purchase confirmed (new stock count)
+            case 0x084: GuildTrade(sub, w, bought: false); break; // guild sale confirmed (new stock count)
             case 0x086:                                   // GP_SERV_COMMAND_GUILD_OPEN: shop hours
                 if (sub.Length >= 5) w.GuildOpenState = sub[4];
+                Log.Info($"[guild] open state {w.GuildOpenState}");
                 break;
             case 0x0E0:                                   // GP_SERV_COMMAND_GROUP_COMLINK (linkshell equipped)
-                if (sub.Length >= 8)
-                {
-                    w.EquippedLinkshellNum = sub[4];
-                    w.EquippedLinkshellSlot = sub[5];
-                    w.EquippedLinkshellBag = sub[6];
-                }
+                // LinkshellNum@4 (1 or 2), ItemIndex@5, Category@6: what is worn in that slot, 0 for nothing.
+                if (sub.Length >= 8 && sub[4] is 1 or 2) w.LinkshellWorn[sub[4] - 1] = (sub[6], sub[5]);
                 break;
             case 0x110:                                   // GP_SERV_COMMAND_UNITY
                 if (sub.Length >= 12)
@@ -188,6 +276,71 @@ public static class PacketParsers
                     if (sub[4] == 0x01) w.WideScan.Clear();
                 }
                 break;
+            case 0x071:                                   // GP_SERV_COMMAND_INFLUENCE (campaign 2 / colonization 3)
+                // Colonization: Mode@4, Ranks u32@16 (six 4-bit coalition ranks), nine u32 zones@20 (bitfields:
+                // rate 7 bits, current bivouacs 3, max bivouacs 3; the first zone unused), Bayld i32@56.
+                if (sub.Length >= 60 && sub[4] == 3)
+                {
+                    uint rk = U32(sub, 16);
+                    for (int i = 0; i < 6; i++) w.CoalitionRanks[i] = (byte)((rk >> (i * 4)) & 0xF);
+                    for (int z = 0; z < 8; z++)
+                    {
+                        uint zv = U32(sub, 20 + (z + 1) * 4);
+                        w.Colonization[z] = ((byte)(zv & 0x7F), (byte)((zv >> 7) & 0x7), (byte)((zv >> 10) & 0x7));
+                    }
+                    w.Bayld = (int)U32(sub, 56);
+                    w.ColonizationKnown = true;
+                }
+                break;
+            case 0x11E:                                   // GP_SERV_COMMAND_JUMP: ActIndex u16@4, who jumped
+                if (sub.Length >= 6) { w.LastJumpIndex = U16(sub, 4); w.JumpSeq++; }
+                break;
+            case 0x0A0:                                   // GP_SERV_COMMAND_MAP_GROUP: id@4, zone i16@8, x/y/z@12
+                // One party or alliance member's position, for the map. y is height and z the horizontal
+                // axis here, the same arrangement as our entity fields.
+                if (sub.Length >= 24)
+                    lock (w.PartyMapPositions)
+                        w.PartyMapPositions[U32(sub, 4)] = (F32(sub, 12), F32(sub, 16), F32(sub, 20), w.NowMs);
+                break;
+            case 0x031:                                   // GP_SERV_COMMAND_RECIPE: the guild recipe book
+                // Type@48 says which shape this is: 2 is a page of up to 16 product item ids, 1 and 3 are
+                // one recipe (product@4, the skill gates, then itemnum[8]@16 and itemcount[8]@32).
+                if (sub.Length >= 50)
+                {
+                    ushort rtype = U16(sub, 48);
+                    if (rtype == 2)
+                    {
+                        var products = new List<ushort>();
+                        for (int i = 0; i < 16; i++) { ushort it = U16(sub, 16 + i * 2); if (it != 0) products.Add(it); }
+                        lock (w.RecipeList) { w.RecipeList.Clear(); w.RecipeList.AddRange(products); }
+                        w.RecipeMore = U16(sub, 50);
+                    }
+                    else if (rtype is 1 or 3)
+                    {
+                        var mats = new List<(ushort, ushort)>();
+                        for (int i = 0; i < 8; i++)
+                        {
+                            ushort it = U16(sub, 16 + i * 2), ct = U16(sub, 32 + i * 2);
+                            if (it != 0) mats.Add((it, ct));
+                        }
+                        lock (w.RecipeList) { w.RecipeProduct = U16(sub, 4); w.RecipeMaterials.Clear(); w.RecipeMaterials.AddRange(mats); }
+                    }
+                    w.RecipeSeq++;
+                }
+                break;
+            case 0x041: BlackList(sub, w); break;         // GP_SERV_COMMAND_BLACK_LIST (up to 12 names)
+            case 0x042:                                   // GP_SERV_COMMAND_BLACK_EDIT: SAVE_BLACK@4, Mode@24
+                if (sub.Length >= 25)
+                {
+                    string bn = Str(sub, 8, 16);
+                    lock (w.Blacklist)
+                    {
+                        if (sub[24] == 0 && bn.Length > 0 && !w.Blacklist.Contains(bn)) w.Blacklist.Add(bn);
+                        else if (sub[24] == 1) w.Blacklist.Remove(bn);
+                    }
+                    w.BlacklistResult = sub[24];
+                }
+                break;
             case 0x11A:                                   // GP_SERV_COMMAND_EMOTE_LIST
                 if (sub.Length >= 10) { w.JobEmotes = U32(sub, 4); w.ChairEmotes = U16(sub, 8); }
                 break;
@@ -196,23 +349,38 @@ public static class PacketParsers
             case 0x0CC: LinkshellMessage(sub, w); break;  // GP_SERV_COMMAND_LINKSHELL_MESSAGE
             case 0x052: EventUcOff(sub, w); break;        // GP_SERV_COMMAND_EVENTUCOFF (event control released)
             case 0x065: WarpPos(sub, w); break;           // GP_SERV_COMMAND_WPOS2 (the server MOVED an entity)
+            case 0x05B: WarpPos(sub, w); break;           // GP_SERV_COMMAND_WPOS (same layout: setPos, eventendxzy)
             case 0x05F: MusicChange(sub, w); break;       // GP_SERV_COMMAND_MUSIC (one music slot changed)
             case 0x058: Assist(sub, w); break;            // GP_SERV_COMMAND_ASSIST (/assist reply)
             case 0x021: TradeReq(sub, w); break;          // someone wants to trade with us
             case 0x022: TradeRes(sub, w); break;          // the trade changed state
             case 0x023: TradeTheirItem(sub, w); break;    // what THEY put up
             case 0x025: TradeMyItem(sub, w); break;       // what WE put up, confirmed by the server
-            case 0x01D: w.InventoryReady = true; break;   // GP_SERV_COMMAND_ITEM_SAME (listing finished)
+            // GP_SERV_COMMAND_ITEM_SAME: State@4 is 0 while containers are still loading and 1 once all are.
+            // The zone-in burst opens with two of them before any item, so any 0x01D used to mark the
+            // listing done and the whole inventory then counted as items arriving.
+            case 0x01D: if (sub.Length > 4 && sub[4] == 1) w.InventoryReady = true; break;
             case 0x032: EventStart(sub, w, false); break; // GP_SERV_COMMAND_EVENT (npc menu/cutscene)
             // 0x033 EVENTSTR: an event START with string params — SAME leading layout as 0x032
             // (UniqueNo@4, ActIndex@8, EventNum@10, EventPara@12). Unhandled, it was another way to strand
             // a char in-event with "no parsed id" (the packet-coverage thorn: every event start must land).
             case 0x033: EventStart(sub, w, false); break; // GP_SERV_COMMAND_EVENTSTR (event with string params)
             case 0x034: EventStart(sub, w, true); break;  // GP_SERV_COMMAND_EVENTNUM (event with numeric params)
+            case 0x05C: EventPending(sub, w, false); break; // GP_SERV_COMMAND_PENDINGNUM (numbers for a running event)
+            case 0x05D: EventPending(sub, w, true); break;  // GP_SERV_COMMAND_PENDINGSTR (numbers + four strings)
+            case 0x0BF: EventRegistration(sub, w); break;   // GP_SERV_COMMAND_REGISTRATION (entrance answered)
             case 0x062: Skills2(sub, w); break;           // GP_SERV_COMMAND_CLISTATUS2 (skill levels)
             case 0x01E: ItemNum(sub, w); break;           // GP_SERV_COMMAND_ITEM_NUM (quantity-only update; how gil grants arrive)
             case 0x01F: ItemList(sub, w); break;          // GP_SERV_COMMAND_ITEM_LIST (one inventory item)
             case 0x020: ItemAttr(sub, w); break;          // GP_SERV_COMMAND_ITEM_ATTR (item w/ extdata; different layout)
+            case 0x0FA: MyroomOperation(sub, w); break;  // GP_SERV_COMMAND_MYROOM_OPERATION (furniture / plant reply)
+            case 0x026: ItemSubcontainer(sub, w); break; // GP_SERV_COMMAND_ITEM_SUBCONTAINER (a mannequin's eight pieces)
+            case 0x0C9: EquipInspect(sub, w); break;    // GP_SERV_COMMAND_EQUIP_INSPECT (/check on a player)
+            case 0x05A: MotionMes(sub, w); break;       // GP_SERV_COMMAND_MOTIONMES (someone's emote)
+            case 0x0E1: GroupId(sub, w); break;         // GP_SERV_COMMAND_GROUP_CHECKID (our party's group id)
+            case 0x059: WorldPassReply(sub, w); break;  // GP_SERV_COMMAND_FRIENDPASS (world pass number)
+            case 0x008: ZonesVisited(sub, w); break;    // GP_SERV_COMMAND_ENTERZONE (bitmap of zones entered)
+            case 0x04D: ServerMessage(sub, w); break;   // GP_SERV_COMMAND_FRAGMENTS (the server message, in chunks)
             case 0x06F: CombineAns(sub, w); break;        // GP_SERV_COMMAND_COMBINE_ANS (synthesis result)
             case 0x04B: PostBoxResult(sub, w); break;     // GP_SERV_COMMAND_PBX_RESULT (delivery box reply/ack)
             case 0x04C: AucResp(sub, w); break;           // GP_SERV_COMMAND_AUC (bid result: Result@6, ItemNo@12)
@@ -226,12 +394,28 @@ public static class PacketParsers
             case 0x119: AbilRecast(sub, w); break;
             case 0x057: WeatherChange(sub, w); break;    // GP_SERV_COMMAND_WEATHER
             case 0x0AE: MountData(sub, w); break;         // GP_SERV_COMMAND_MOUNT_DATA (owned-mount bitmask)
+            case 0x0B4:                                   // GP_SERV_COMMAND_CONFIG: SAVE_CONF ConfData u32@4
+                if (sub.Length >= 8) { w.ConfigFlags = U32(sub, 4); w.ConfigKnown = true; }
+                // SAVE_CONF is 15 packed bytes, then GmLevel, then the party languages@20 (bit 0 Japanese,
+                // 1 English, 2 German, 3 French, 4 other).
+                if (sub.Length >= 21) w.PartyLanguages = sub[20];
+                break;
             case 0x070: CombineAns(sub, w); break;        // GP_SERV_COMMAND_COMBINE_INF (same layout, party view)
             case 0x05E: Conquest(sub, w); break;          // GP_SERV_COMMAND_CONQUEST (region control + points)
             case 0x115: FishGame(sub, w); break;          // GP_SERV_COMMAND_FISH (mini-game parameters)
             case 0x063: MiscData(sub, w); break;          // GP_SERV_COMMAND_MISCDATA (merit + job point pools)
             case 0x08C: MeritList(sub, w); break;         // GP_SERV_COMMAND_MERIT (per-merit upgrade counts)
             case 0x08D: JobPointList(sub, w); break;      // GP_SERV_COMMAND_JOB_POINTS (job point gift levels)
+            // GP_SERV_PACKET_ALTER_EGO_POINTS: Points u16@4, Upgrades u8[32]@8, Costs u16[32]@40.
+            case 0x08E:
+                Log.Info($"[aep] 0x08E {sub.Length}B, points {(sub.Length >= 6 ? U16(sub, 4) : -1)}");
+                if (sub.Length >= 104)
+                {
+                    w.AlterEgoPoints = U16(sub, 4);
+                    for (int i = 0; i < 32; i++) { w.AlterEgoUpgrades[i] = sub[8 + i]; w.AlterEgoCosts[i] = U16(sub, 40 + i * 2); }
+                    w.AlterEgoKnown = true;
+                }
+                break;
         // GP_SERV_COMMAND_ABIL_RECAST (ability recast snapshot)
             default:
                 // EVERY opcode the server can send is KNOWN (ServerOpcodes, generated from the server's own
@@ -329,8 +513,12 @@ public static class PacketParsers
             Log.Info($"[chatdbg] len={b.Length} kind={kind} name='{name}' msg='{msg}' raw={hex}");
         }
         if (msg.Length == 0) return;
-        // A graphical client wants EVERY channel — append all kinds to the chat log.
-        w.AddChat(kind, name, msg, w.NowMs);
+        // A graphical client wants EVERY channel. The log keeps retail's mode for it, not the channel.
+        // Say, shout, tell, emote and yell from a blacklisted player are not shown, as in retail.
+        bool blocked = false;
+        if (name.Length > 0 && kind is 0 or 1 or 3 or 8 or 26)
+            lock (w.Blacklist) blocked = w.Blacklist.Exists(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
+        if (!blocked) w.AddChat(ChatModes.FromChannel(kind), name, msg, w.NowMs);
         // The bot coordination bus still keys the specific channels it uses.
         if (name.Length == 0) return;
         if (kind == 3) w.Tells[name] = (msg, w.NowMs);
@@ -346,6 +534,11 @@ public static class PacketParsers
     /// plain text so the protocol layer keeps working standalone.
     public static System.Func<byte[], string>? ChatTextDecoder;
 
+    /// The game's own name for an NPC or monster in a zone (zone, entity id), set by a client that can read
+    /// the per-zone name lists from the DAT. The server sends a name only sometimes and in its own spelling
+    /// ("Savanna_Rarab"); the client shows the list's ("Savanna Rarab"), so a known name always wins.
+    public static System.Func<ushort, uint, string?>? EntityNameLookup;
+
     static string ChatText(ReadOnlySpan<byte> b, int off, int max)
     {
         if (ChatTextDecoder is null) return Str(b, off, max);
@@ -354,6 +547,36 @@ public static class PacketParsers
         while (end < b.Length && end < off + max && b[end] != 0) end++;
         try { return ChatTextDecoder(b[off..end].ToArray()); }
         catch { return Str(b, off, max); }
+    }
+
+    // 0x044 GP_SERV_COMMAND_EXTENDED_JOB: Job u8@4 picks the payload (the server's 0x044_extended_job_*.h).
+    // PUP (18): Head@8, Frame@9, Attachments[12]@10, Name[16]@88, HP/MaxHP/MP/MaxMP u16@104, melee, ranged and
+    // magic skill with caps u16@112..123, then STR..CHR each with its bonus u16@128..155. What is owned:
+    // heads u32@24 and frames u32@28 (bit = id & 0x0F), attachments 32 bytes@56 (bit = id). Head and frame are
+    // items 0x2000 + id, attachments 0x2100 + id (puppetutils.cpp). BLU (16): SetSpells[20]@8, each a spell
+    // id minus 512 (0 = empty).
+    static void ExtendedJob(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 8) return;
+        byte job = b[4];
+        if (job == 18 && b.Length >= 156)
+        {
+            var a = new WorldState.AutomatonInfo
+            {
+                Head = b[8], Frame = b[9], Attachments = b.Slice(10, 12).ToArray(), Name = Str(b, 88, 16),
+                Hp = U16(b, 104), MaxHp = U16(b, 106), Mp = U16(b, 108), MaxMp = U16(b, 110),
+                UnlockedHeads = U32(b, 24), UnlockedFrames = U32(b, 28), UnlockedAttachments = b.Slice(56, 32).ToArray(),
+            };
+            for (int i = 0; i < 6; i++) a.Skills[i] = U16(b, 112 + 2 * i);
+            for (int i = 0; i < 14; i++) a.Stats[i] = U16(b, 128 + 2 * i);
+            w.Automaton = a;
+            Log.Info($"[pup] automaton '{a.Name}' head {a.Head} frame {a.Frame}");
+        }
+        else if (job == 16 && b.Length >= 28)
+        {
+            w.BluSetSpells = b.Slice(8, 20).ToArray();
+            Log.Info($"[blu] set spells {string.Join(",", w.BluSetSpells)}");
+        }
     }
 
     static string Str(ReadOnlySpan<byte> b, int off, int max)
@@ -403,6 +626,14 @@ public static class PacketParsers
     {
         if (b.Length < 8) return;
         ushort type = U16(b, 4);
+        // Unity (0x07): resultSet@8 (0 last week, 1 this week), dataType@9; for 1 (members) and 2 (points),
+        // statusFlag u16@16 then eleven u32 totals, one per unity leader, from @20.
+        if (type == 0x07 && b.Length >= 64 && b[8] <= 1 && b[9] is 1 or 2)
+        {
+            var into = b[9] == 1 ? w.UnityMembers[b[8]] : w.UnityPoints[b[8]];
+            for (int i = 0; i < 11; i++) into[i] = U32(b, 20 + 4 * i);
+            w.UnityRankingSeq++;
+        }
         if (type == 0x02)
         {
             if (b.Length < 13) return;
@@ -410,8 +641,18 @@ public static class PacketParsers
             ushort bits = U16(b, 10);
             w.MeritPoints = (byte)(bits & 0x7F);
             w.MeritModeEnabled = (bits & 0x8000) != 0;   // bit 15; bit 14 is xpCappedOrMeritMode
+            w.CanUseMeritMode = (bits & 0x2000) != 0;    // bit 13: level 75 and the Limit Breaker key item
             w.MaxMeritPoints = b[12];
             Log.Info($"[merits] {w.MeritPoints}/{w.MaxMeritPoints} merits, {w.LimitPoints} limit points, mode={w.MeritModeEnabled}");
+        }
+        else if (type == 0x06)
+        {
+            // Homepoints: homePoint u32[4]@8, survivalGuide u32[4]@24, waypoint u32[4]@40.
+            if (b.Length < 24) return;
+            b.Slice(8, 16).CopyTo(w.HomePointBits);
+            if (b.Length >= 40) b.Slice(24, 16).CopyTo(w.SurvivalBits);
+            if (b.Length >= 56) b.Slice(40, 16).CopyTo(w.WaypointBits);
+            w.HomePointsKnown = true;
         }
         else if (type == 0x05)
         {
@@ -516,7 +757,23 @@ public static class PacketParsers
         w.ConquestWindurstPct = b[0x8B];
         w.ConquestNextTally = b[0x8C];
         w.ConquestPoints = U32(b, 0x90);
-        if (b.Length >= 0xB4) w.ImperialStanding = U32(b, 0xB0);
+        if (b.Length >= 0xB4)
+        {
+            w.ImperialStanding = U32(b, 0xB0);
+            // besiegedoverview_t@0xA0: AstralCandescence bits 0-1, AlZahbiOrders 2-3 (the stronghold levels and
+            // orders repeat in each stronghold's own word). besiegedstronghold_t@0xA4, 0xA8, 0xAC: Orders bits 0-2,
+            // Forces 3-10, Level 11-14, MirrorDestroyed 15, Mirrors 16-19 (the server halves the count), Prisoners 20-23.
+            uint ov = U32(b, 0xA0);
+            w.AstralCandescence = (byte)(ov & 3);
+            w.AlZahbiOrders = (byte)((ov >> 2) & 3);
+            for (int i = 0; i < 3; i++)
+            {
+                uint s = U32(b, 0xA4 + i * 4);
+                w.Strongholds[i] = ((byte)(s & 7), (byte)((s >> 3) & 0xFF), (byte)((s >> 11) & 0xF),
+                                    (byte)((s >> 16) & 0xF), (byte)((s >> 20) & 0xF), ((s >> 15) & 1) != 0);
+            }
+            w.BesiegedKnown = true;
+        }
         w.ConquestKnown = true;
         Log.Info($"[conquest] points={w.ConquestPoints} tally in {w.ConquestNextTally} " +
                  $"pct S{w.ConquestSandoriaPct}/B{w.ConquestBastokPct}/W{w.ConquestWindurstPct}");
@@ -552,7 +809,23 @@ public static class PacketParsers
     {
         if (b.Length < 0x0B) return;
         uint id = U32(b, 4);
-        if (!w.Entities.TryGetValue(id, out var e)) { e = new Entity { Id = id }; w.Entities[id] = e; }
+        // Mask bit 0x20 is a despawn (entity_update.cpp writes 0x30 for NPCs, char_update.cpp SendFlg.Despawn
+        // for PCs): a released trust, a pet, a mob gone after death, a player out of range. The entity leaves
+        // our world; without this they stayed drawn and targetable forever.
+        if ((b[0x0A] & 0x20) != 0 && id != w.MyId)
+        {
+            w.Entities.Remove(id);
+            if (w.CurrentTargetId == id) w.CurrentTargetId = 0;
+            return;
+        }
+        if (!w.Entities.TryGetValue(id, out var e))
+        {
+            e = new Entity { Id = id, FirstSeenMs = w.NowMs };
+            if (isPc) e.IsPc = true;
+            w.Entities[id] = e;
+        }
+        // An NPC or monster's name comes from the zone's own list whenever we do not hold one yet.
+        if (!isPc && e.Name.Length == 0 && EntityNameLookup?.Invoke(w.ZoneId, id) is { } listed) e.Name = listed;
         byte mask = b[0x0A];
         if (b.Length >= 10) e.Index = U16(b, 8);
 
@@ -564,10 +837,24 @@ public static class PacketParsers
         if ((mask & 0x04) != 0 && b.Length > 0x29)         // UPDATE_HP -> hp% (+ NPC type/allegiance)
         {
             e.Hpp = b[0x1E];
+            e.Animation = b[0x1F];                         // server_status: 33 resting, 47 sitting, 63+ chair...
+            if (b.Length >= 0x2C)
+            {
+                uint f1 = U32(b, 0x20), f2 = U32(b, 0x24), f3 = U32(b, 0x28);
+                e.ServerHidden = (f1 & 0x06u) != 0 || (f1 & (1u << 29)) != 0 || (!isPc && (f2 & (1u << 31)) != 0);
+                e.NameHidden = !isPc && (f3 & (1u << 29)) != 0;
+            }
             if (!isPc)                                     // 0x27/0x29 are NPC-layout fields; for a PC those
             {                                              // bytes are Flags1/2 bits — garbage as type data
                 e.NamePrefix = b[0x27];
                 e.Allegiance = b[0x29];
+                // 0x20 bit 0 is retail's MonsterFlag (Flags1), set for a monster, pet or trust and never for an
+                // NPC, so it is what tells a field manual or outpost from a mob. This used to read 0x25 bit
+                // 0x08, which the server wrote for a living mob until it started putting the model's hitbox
+                // size there (Flags2.g = size x 10, entity_update.cpp): a Savanna Rarab (1.1) still had the
+                // bit, a Tiny Mandragora (0.6), Jubjub (2.0) or Hill Lizard (1.6) did not, so those were taken
+                // for NPCs and could not be fought by the auto-engage or told apart for talking.
+                e.Combatant = (b[0x20] & 0x01) != 0;
                 e.TypeKnown = true;
             }
         }
@@ -584,20 +871,22 @@ public static class PacketParsers
         // GrapIDTbl[9]@0x48. The anchor that pins this is the PC name at 0x5A, which is live-verified, and
         // 0x5A minus the 18-byte table is exactly 0x48. Reading a PC's look at 0x30 was reading its costume
         // id and custom properties as race, face and gear.
-        if ((mask & 0x10) != 0)
+        // An NPC's look is NOT gated on UPDATE_LOOK: entity_update.cpp writes it at 0x30 in every 0x00E, and
+        // spawns are sent as UPDATE_ALL_MOB (0x0F), which leaves the bit clear. Gating on it left every NPC
+        // spawned that way without a look, so Artisan Moogle, doors and the card-game NPCs were capsules.
+        if ((mask & 0x10) != 0 || !isPc)
         {
             int lookOff = isPc ? 0x48 : 0x30;
             if (isPc && b.Length >= lookOff + 18)
             {
-                // A PC has no look_t size field here: the server puts it in Flags1.GraphSize (bits 9-10 of
-                // Flags1@0x20), and GrapIDTbl starts at the face/race pair.
-                var lk = new EntityLook { Type = (ushort)((U32(b, 0x20) >> 9) & 0x3), Known = true };
-                lk.Face = b[lookOff]; lk.Race = b[lookOff + 1];
-                lk.Head = U16(b, lookOff + 2); lk.Body = U16(b, lookOff + 4);
-                lk.Hands = U16(b, lookOff + 6); lk.Legs = U16(b, lookOff + 8);
-                lk.Feet = U16(b, lookOff + 10); lk.Main = U16(b, lookOff + 12);
-                lk.Sub = U16(b, lookOff + 14); lk.Ranged = U16(b, lookOff + 16);
-                e.Look = lk;
+                // A PC's look is ALWAYS the equipped kind: 0x00D is the packet the server sends for
+                // players, and char_update.cpp fills GrapIDTbl with race/face plus the eight gear ids.
+                // This used to read Flags1.GraphSize (bits 9-10 of Flags1@0x20) as the MODELTYPE, which it
+                // is not: that field is char_look.size, the character's build, and it is 2 on an ordinary
+                // character. 2 is MODEL_DOOR in the type enum, so every other player was classified as a
+                // door and the renderer drew nothing at all for them, nameplate floating over empty ground.
+                e.Look = GrapLook(b, lookOff);
+                if (e.Look.Type == 0) Log.Info($"[look] 0x{id:X} whole-body model {e.Look.ModelId} (GrapIDTbl {Convert.ToHexString(b.Slice(lookOff, 18))})");
             }
             else if (!isPc && b.Length >= 0x34)
             {
@@ -620,7 +909,20 @@ public static class PacketParsers
         {
             int end = nameOff;
             while (end < b.Length && end < nameOff + 16 && b[end] != 0) end++;
-            if (end > nameOff) e.Name = System.Text.Encoding.ASCII.GetString(b[nameOff..end]);
+            string sent = System.Text.Encoding.ASCII.GetString(b[nameOff..end]);
+            if (end > nameOff && (isPc || EntityNameLookup?.Invoke(w.ZoneId, id) is null))
+                e.Name = sent;
+            // A door or ship names its zone element ("_6u1"), a lift its own ("@090"), in the field's first 4 bytes.
+            // A transport follows it with the leg's start (u32, whole seconds) and a lift with its travel time in
+            // seconds (entity_update.cpp getTransportNPCName). The start makes the name run past 4 bytes, so the
+            // element is cut from the field rather than taken from the zero-terminated name.
+            // A port ship puts a number there instead (its DAT, EntityModelCache.ShipPath), then the phase's start.
+            if (!isPc && b.Length >= nameOff + 8) { e.TransportId = U32(b, nameOff); e.TransportStart = U32(b, nameOff + 4); }
+            if (!isPc && b.Length >= nameOff + 4 && b[nameOff] is (byte)'_' or (byte)'@')
+            {
+                e.Element = System.Text.Encoding.ASCII.GetString(b.Slice(nameOff, 4));
+                if (b[nameOff] == '@' && b.Length > nameOff + 8) e.TransportTravel = b[nameOff + 8];
+            }
         }
         e.LastSeenMs = w.NowMs;
     }
@@ -636,8 +938,21 @@ public static class PacketParsers
         if (w.SubJob < 16) w.SubJobLevel = b[16 + w.SubJob];
         for (byte j = 1; j < 16; j++) w.JobLevels[j] = b[16 + j];   // full per-job table (seesaw leveling reads it)
         for (int i = 0; i < 7; i++) w.Stats[i] = U16(b, 32 + i * 2);
-        w.MaxHp = (int)U32(b, 60);
-        w.MaxMp = (int)U32(b, 64);
+        // The server fills these with health.maxhp/maxmp, the maximum BEFORE gear and food; 0x061 carries
+        // GetMaxHP(), the real one. Writing both into MaxHp let whichever came last win, and a late 0x01B
+        // showed HP above max (459/423).
+        w.BaseMaxHp = (int)U32(b, 60);
+        w.BaseMaxMp = (int)U32(b, 64);
+        // Until a 0x061 arrives, the base is the best maximum there is (a session can run a while first).
+        if (w.MaxHp == 0) w.MaxHp = w.BaseMaxHp;
+        if (w.MaxMp == 0) w.MaxMp = w.BaseMaxMp;
+        // The tail added for master levels: mastery_rank@0x66, job_mastery_flags u32@0x68, then one master
+        // level per job id @0x6C (24 of them).
+        if (b.Length >= 0x6C + 24)
+        {
+            w.MasteryRank = b[0x66];
+            for (int j = 0; j < 24; j++) w.MasterLevels[j] = b[0x6C + j];
+        }
     }
 
     // 0x037 CCharStatusPacket (GP_SERV_SERVERSTATUS, char_status.cpp): BufStatus[32]@4,
@@ -651,6 +966,13 @@ public static class PacketParsers
         w.Hpp = (byte)((flags0 >> 16) & 0xFF);
         w.VisibleGmLevel = (byte)((flags0 >> 29) & 0x7);   // flags0_t.GmLevel:3 (top bits) — !togglegm visibility
         w.ServerStatus = b[48];
+        // Flags1@0x2C: Speed in the low 12 bits (40 is normal, 1/8 yalm a second per point; a mount raises
+        // it), FreezeFlag bit 13 (the server holding us still, e.g. while a chest opens). mount_id@0x5B is
+        // the Mounted effect's power, which mount we sit on.
+        uint flags1 = U32(b, 44);
+        w.MySpeed = (int)(flags1 & 0xFFF);
+        w.Frozen = (flags1 & (1u << 13)) != 0;
+        if (b.Length > 0x5B) w.MountId = b[0x5B];
         // Status effect ids: BufStatus[32]@0x04 holds the LOW BYTE of each id, and BufStatusBits@0x4C holds
         // two bits per slot that carry the rest (bit 2i means add 256, bit 2i+1 means add 512, per the
         // server's own packing in status_effect_container.cpp). Without the high bits every effect from 256
@@ -676,6 +998,14 @@ public static class PacketParsers
     // lands on the mesh.) WorldState is (X, Y=vertical, Z) to match the navmesh + entity_update.
     static void ZoneIn(ReadOnlySpan<byte> b, WorldState w)
     {
+        // PlayTime@0xA0: total seconds played, after the name (0x84), certificate (0x94) and two u16s.
+        if (b.Length >= 0xA4) { w.PlayTimeSeconds = U32(b, 0xA0); w.PlayTimeAtMs = System.Math.Max(1, w.NowMs); }
+        // LoginState u32@0x80 is 1 (SAVE_LOGIN_STATE_MYROOM) inside a Mog House, and then MyroomMapNumber
+        // u16@0xAA names the Mog House model to draw instead of the zone (0x01FF outside one).
+        w.MogHouseModel = 0;
+        if (b.Length >= 0xAC && U32(b, 0x80) == 1 && U16(b, 0xAA) is ushort mh && mh != 0x01FF) w.MogHouseModel = mh;
+        Log.Always($"[zone-in] 0x00A {b.Length}B, play time {(b.Length >= 0xA4 ? U32(b, 0xA0) : 0)}s" +
+                   (w.MogHouseModel != 0 ? $", Mog House model 0x{w.MogHouseModel:X}" : ""));
         // Per-zone state does not carry across a zone line: drop any open shop and the current target.
         // Party, buffs and inventory DO persist across zones, so they are left alone; the next 0x037
         // refreshes status icons.
@@ -700,6 +1030,10 @@ public static class PacketParsers
         foreach (var staleId in System.Linq.Enumerable.ToArray(w.Entities.Keys))
             if (staleId != w.MyId) w.Entities.Remove(staleId);
         if (b.Length >= 10) w.MyIndex = U16(b, 8);   // ActIndex = our targid, for self-targeted job abilities
+        // SubMapNumber@96: which floor of a multi-level zone the server has us on (loc.boundary). The
+        // offset follows from ZoneNo@48 and the fields between, and lands just before EventPara@100,
+        // which this parser already reads.
+        if (b.Length >= 98) w.SubMap = U16(b, 96);
         if (b.Length >= 24)
         {
             if (Environment.GetEnvironmentVariable("XI_DEBUG") == "1")
@@ -712,6 +1046,7 @@ public static class PacketParsers
         // w.Y as the vertical, so any session that did not overwrite these before the next 0x015 went out
         // told the server its height was its z, and the two came back transposed on the following login.
         w.X = F32(b, 12); w.Y = F32(b, 16); w.Z = F32(b, 20);
+        w.ArriveX = w.X; w.ArriveY = w.Y; w.ArriveZ = w.Z; w.ArriveSeq++;
         }
         // The Vana'diel clock, the zone's weather and its five BGM slots all ride the zone-in packet.
         // Offsets follow GP_SERV_COMMAND_LOGIN after the 44-byte PosHead: ZoneNo@48, GameTime@60,
@@ -742,9 +1077,18 @@ public static class PacketParsers
             ushort evt = U16(b, 100);
             if (evt is > 0 and < 0xFFFF)
             {
+                // A zone-in cutscene belongs to the player (the zone actor's script) and is started exactly
+                // like a 0x032: without the serial bump a graphical client never ran it, never ended it, and
+                // the server kept the character event-locked, ignoring every NPC talk for the session.
+                w.EventNpcId = w.MyId;
+                w.EventNpcIndex = w.MyIndex;
                 w.EventId = evt;
+                w.EventZone = 0;
+                w.EventParams = System.Array.Empty<int>();
+                w.EventStrings = System.Array.Empty<string>();
                 w.EventActive = true;
-                Log.Info($"[zone-in] PENDING EVENT {evt} (0x00A EventPara@100) — finishable BY ID, no sweep");
+                w.EventSerial++;
+                Log.Info($"[zone-in] PENDING EVENT {evt} (0x00A EventPara@100), finishable by id, no sweep");
             }
         }
         // Self appearance rides the zone-in as GrapIDTbl[9] at 68, right after MapNumber and right before
@@ -753,7 +1097,7 @@ public static class PacketParsers
         for (int o = 24; o + 18 <= b.Length; o += 2)
         {
             if (!ReadGrapIdTbl(b, o, w)) continue;
-            Log.Info($"[zone-in] self look: race={w.MyLook.Race} face={w.MyLook.Face} body={w.MyLook.Body}");
+            Log.Info($"[zone-in] self look: {(w.MyLook.Type == 0 ? $"whole-body model {w.MyLook.ModelId}" : $"race={w.MyLook.Race} face={w.MyLook.Face} body={w.MyLook.Body}")}");
             break;
         }
         Log.Info($"[zone-in] len={b.Length} zone@48={w.ZoneId}");
@@ -774,7 +1118,26 @@ public static class PacketParsers
         if (numbered)
             w.AddZoneMessage(new ZoneMessage(0, 0, U16(b, 12), 0, new[] { (int)U32(b, 4), (int)U32(b, 8), 0, 0 }, Table: MessageTable.System));
         else
-            w.AddZoneMessage(new ZoneMessage(U32(b, 4), U16(b, 8), U16(b, 10), b[12], new int[4], Table: MessageTable.System));
+        {
+            // Data@13 carries the arguments as text the client splits up: "Para0 5 Para1 7" for numbers and
+            // "string2 Zzthenenfen string3 523" for strings (0x009_message.cpp), slot number in the key.
+            var ps = new int[4];
+            var ss = new string?[4];
+            if (b.Length > 13)
+            {
+                var toks = Str(b, 13, Math.Min(128, b.Length - 13)).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                for (int t = 0; t + 1 < toks.Length; t += 2)
+                {
+                    string key = toks[t];
+                    if (key.Length < 2 || !char.IsDigit(key[^1])) continue;
+                    int slot = key[^1] - '0';
+                    if (slot >= 4) continue;
+                    if (key.StartsWith("Para") && int.TryParse(toks[t + 1], out var pv)) ps[slot] = pv;
+                    else if (key.StartsWith("string")) ss[slot] = toks[t + 1];
+                }
+            }
+            w.AddZoneMessage(new ZoneMessage(U32(b, 4), U16(b, 8), U16(b, 10), b[12], ps, Table: MessageTable.System, Strings: ss));
+        }
     }
 
     // 0x02D GP_SERV_COMMAND_BATTLE_MESSAGE2. Same fields as 0x029 in a DIFFERENT order: here the ActIndex
@@ -786,7 +1149,7 @@ public static class PacketParsers
         if (b.Length < 28) return;
         w.AddZoneMessage(new ZoneMessage(U32(b, 4), U16(b, 12), U16(b, 24), b[26],
                                          new[] { (int)U32(b, 16), (int)U32(b, 20), 0, 0 },
-                                         Table: MessageTable.Battle));
+                                         Table: MessageTable.Battle, Target: U32(b, 8)));
     }
 
     /// Rebuild 32 status effect ids from the split encoding the server uses in BOTH 0x037 (our own) and
@@ -847,10 +1210,14 @@ public static class PacketParsers
     // 0x083 GUILD_BUYLIST and 0x085 GUILD_SELLLIST: thirty GP_GUILD_ITEM rows at 4, each 8 bytes
     // (ItemNo@0, Count@2, Max@3, Price@4 signed), then Count@244 and Stat@245. The two packets share this
     // layout exactly and differ only in which list they fill, so they share the parser.
+    // A list longer than thirty comes in several packets, numbered in Stat: 0x40 on the first of several, 1, 2
+    // and on for the next, 0x80 added on the last (a single packet is 0x80; s2c/0x085_guild_selllist.cpp). Only
+    // the first starts the list over: clearing on every packet kept Windurst Woods' bonecraft guild's last 29
+    // of 59 wares and lost the rest.
     static void GuildList(ReadOnlySpan<byte> b, WorldState w, List<(ushort, byte, byte, int)> into)
     {
         if (b.Length < 246) return;
-        into.Clear();
+        if ((b[245] & 0x3F) == 0) into.Clear();
         int rows = System.Math.Min((int)b[244], 30);
         for (int i = 0; i < rows; i++)
         {
@@ -859,6 +1226,7 @@ public static class PacketParsers
             if (item == 0) continue;
             into.Add((item, b[o + 2], b[o + 3], BinaryPrimitives.ReadInt32LittleEndian(b[(o + 4)..])));
         }
+        Log.Info($"[guild] list: {into.Count} row(s) (count byte {b[244]}, stat {b[245]})");
     }
 
     // 0x0C8 GP_SERV_COMMAND_GROUP_TBL: Kind@4, then GroupTbl[20]@8 at 12 bytes each, UniqueNo@+0,
@@ -878,6 +1246,13 @@ public static class PacketParsers
             byte f = b[o + 6];
             w.Alliance.Add(new AllianceSlot(who, U16(b, o + 4), (byte)(f & 0x3),
                                             (f & 0x4) != 0, (f & 0x8) != 0, U16(b, o + 8)));
+        }
+        // An empty table is the server saying there is no group (a disband sends GROUP_TBL(nullptr)), so the
+        // members we were tracking are gone too. A non-empty table can leave trusts out, so it prunes nothing.
+        if (w.Alliance.Count == 0 && w.PartyMembers.Count > 0)
+        {
+            w.PartyMembers.Clear();
+            Log.Info("[party] group dissolved");
         }
         Log.Info($"[alliance] {w.Alliance.Count} member(s)");
     }
@@ -961,6 +1336,7 @@ public static class PacketParsers
     static void Currencies(ReadOnlySpan<byte> b, WorldState w, int opcode)
     {
         if (!CurrencyFields.TryGetValue($"0x{opcode:X3}", out var fields)) return;
+        Log.Always($"[currencies] 0x{opcode:X3} {b.Length}B");
         foreach (var (name, off, width, signed) in fields)
         {
             if (off + width > b.Length) continue;
@@ -985,7 +1361,7 @@ public static class PacketParsers
         int index = (b[5] >> 6) & 0x3;
         if (index > 1) return;
         w.LinkshellMessage[index] = Str(b, 8, 128);
-        if (b.Length >= 176) w.LinkshellName[index] = Str(b, 160, 16);
+        if (b.Length >= 176) w.LinkshellName[index] = LinkshellNames.Decode(b.Slice(160, 15));
     }
 
     // 0x076 GP_SERV_COMMAND_GROUP_EFFECTS: Members[5]@4, each 48 bytes, UniqueNo@0, ActIndex@4, Bits@8
@@ -1031,13 +1407,15 @@ public static class PacketParsers
     {
         if (b.Length < 8) return;
         uint mode = U32(b, 4);
+        // Mode 1 answers every 0x05B and 0x05C the client sends, whether or not the script handed back new
+        // numbers, so it is what tells a waiting event script the server has dealt with its update. It is
+        // the only signal counted: the server pushes any 0x05C (new numbers) before it, so the numbers are in
+        // place by then, and counting both let a late acknowledgement wake the next update early.
+        if (mode == 1) w.EventReplySerial++;
         if (mode is 0 or 2)
         {
             if (w.EventActive) Log.Info($"[event] server released event {w.EventId} (mode {mode})");
-            w.EventActive = false;
-            w.EventId = 0;
-            w.EventNpcId = 0;
-            w.EventNpcIndex = 0;
+            w.ClearEvent();
         }
     }
 
@@ -1056,6 +1434,7 @@ public static class PacketParsers
         if (who == w.MyId)
         {
             w.X = x; w.Y = vertical; w.Z = horizZ;   // same fields as the entity branch below
+            w.ArriveX = x; w.ArriveY = vertical; w.ArriveZ = horizZ; w.ArriveSeq++;
             w.Rotation = b[23];
             Log.Info($"[warp] server moved us to ({x:0},{vertical:0},{horizZ:0})");
         }
@@ -1154,18 +1533,28 @@ public static class PacketParsers
         if (o < 0 || o + 18 > b.Length) return false;
         if ((U16(b, o + 2) >> 12) != 1 || (U16(b, o + 4) >> 12) != 2 || (U16(b, o + 6) >> 12) != 3
             || (U16(b, o + 8) >> 12) != 4 || (U16(b, o + 10) >> 12) != 5) return false;
+        var look = GrapLook(b, o);
+        if (look.Type == 1 && look.Race is < 1 or > 8) return false;
+        w.MyLook = look;
+        return true;
+    }
+
+    // One GrapIDTbl[9] as a look, for ourselves (0x00A, 0x051) and other players (0x00D). Normally [0] is
+    // (race << 8) | face and [1..8] the gear tagged head+0x1000 .. ranged+0x8000. When [8] is 0xFFFF, [0] is a
+    // whole-body model id instead: a Monipulator's species look (monstrosity.yaml look, 0x010C for the rabbit,
+    // model 268) or a costume (m_Costume2); the server writes it that way in 0x00A, 0x051 and 0x00D alike.
+    static EntityLook GrapLook(ReadOnlySpan<byte> b, int o)
+    {
         ushort g0 = U16(b, o);
-        byte race = (byte)(g0 >> 8);
-        if (race is < 1 or > 8) return false;
-        w.MyLook = new EntityLook
+        if (U16(b, o + 16) == 0xFFFF) return new EntityLook { Known = true, Type = 0, ModelId = g0 };
+        return new EntityLook
         {
-            Known = true, Type = 1, Race = race, Face = (byte)(g0 & 0xFF),
+            Known = true, Type = 1, Race = (byte)(g0 >> 8), Face = (byte)(g0 & 0xFF),
             Head = (ushort)(U16(b, o + 2) & 0x0FFF), Body = (ushort)(U16(b, o + 4) & 0x0FFF),
             Hands = (ushort)(U16(b, o + 6) & 0x0FFF), Legs = (ushort)(U16(b, o + 8) & 0x0FFF),
             Feet = (ushort)(U16(b, o + 10) & 0x0FFF), Main = (ushort)(U16(b, o + 12) & 0x0FFF),
             Sub = (ushort)(U16(b, o + 14) & 0x0FFF), Ranged = (ushort)(U16(b, o + 16) & 0x0FFF),
         };
-        return true;
     }
 
     // 0x051 GP_SERV_COMMAND_GRAP_LIST: GrapIDTbl[9]@4. The server sends this every time the character's
@@ -1175,7 +1564,7 @@ public static class PacketParsers
     static void GrapList(ReadOnlySpan<byte> b, WorldState w)
     {
         if (ReadGrapIdTbl(b, 4, w))
-            Log.Info($"[look] self appearance changed: main={w.MyLook.Main} body={w.MyLook.Body}");
+            Log.Info($"[look] self appearance changed: {(w.MyLook.Type == 0 ? $"whole-body model {w.MyLook.ModelId}" : $"main={w.MyLook.Main} body={w.MyLook.Body}")}");
     }
 
     // 0x0AC GP_SERV_COMMAND_COMMAND_DATA: four bitmaps of what this character knows, and the authority on
@@ -1215,7 +1604,27 @@ public static class PacketParsers
         var ps = new int[4];
         if (paramsFirst)
             for (int i = 0; i < 4; i++) ps[i] = (int)U32(b, 8 + i * 4);
-        w.AddZoneMessage(new ZoneMessage(U32(b, 4), U16(b, idxOff), U16(b, idxOff + 2), b[idxOff + 4], ps));
+        // Bit 15 of the message number means "no speaker": the server sets it for a line about the player
+        // (or any line sent without its name), e.g. GIL_OBTAINED arriving as 0x8000 + 6551. Looked up with the
+        // bit still on, those lines had no text.
+        ushort mes = U16(b, idxOff + 2);
+        w.AddZoneMessage(new ZoneMessage(U32(b, 4), U16(b, idxOff), (ushort)(mes & 0x7FFF), b[idxOff + 4], ps,
+                                         NoName: (mes & 0x8000) != 0));
+    }
+
+    // 0x027 GP_SERV_COMMAND_TALKNUMWORK2: UniqueNo@4, ActIndex@8, MesNum@10, Type@12, Num1[4]@16,
+    // String1[32]@32, String2[16]@64. Unlike 0x036 it carries numbers and names; the fishing lines use both
+    // ("Zzthenenfen caught a bastore sardine": the name is String1, the fish id Num1[0], the count Num1[1]).
+    // Read as 0x036, it lost all of them ("Caught item#0").
+    static void TalkNumWork2(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 32) return;
+        var ps = new int[4];
+        for (int i = 0; i < 4; i++) ps[i] = (int)U32(b, 16 + i * 4);
+        ushort mes = U16(b, 10);
+        w.AddZoneMessage(new ZoneMessage(U32(b, 4), U16(b, 8), (ushort)(mes & 0x7FFF), b[12], ps,
+                                         Strings: new string?[] { Str(b, 32, 32), Str(b, 64, 16) },
+                                         NoName: (mes & 0x8000) != 0));
     }
 
     static void EventStart(ReadOnlySpan<byte> b, WorldState w, bool num)
@@ -1225,7 +1634,14 @@ public static class PacketParsers
         w.EventNpcId = U32(b, 4);
         w.EventNpcIndex = U16(b, idxOff);
         w.EventId = U16(b, idOff);
+        w.EventZone = U16(b, idOff - 2);
+        // 0x034 carries eight numbers ahead of the ids; 0x032 and 0x033 start with none.
+        var ps = new int[num ? 8 : 0];
+        for (int i = 0; i < ps.Length; i++) ps[i] = (int)U32(b, 8 + i * 4);
+        w.EventParams = ps;
+        w.EventStrings = System.Array.Empty<string>();
         w.EventActive = true;
+        w.EventSerial++;
         Log.Info($"[event] start id={w.EventId} npc=0x{w.EventNpcId:X}#{w.EventNpcIndex} (0x{(num ? 0x34 : 0x32):x2})");
     }
 
@@ -1250,7 +1666,12 @@ public static class PacketParsers
         byte type = (byte)((bits >> 24) & 0x7);
         short dx = unchecked((short)U16(b, 8));
         short dz = unchecked((short)U16(b, 10));
-        w.WideScan[idx] = new WorldState.WideScanMob(idx, lvl, type, dx, dz, Str(b, 12, 16));
+        // The server leaves the name empty for monsters and NPCs; the game names them from its zone list by
+        // entity id, which for a zone entity is 0x01000000 | zone << 12 | index.
+        string name = Str(b, 12, 16);
+        if (name.Length == 0 && EntityNameLookup?.Invoke(w.ZoneId, 0x01000000u | ((uint)w.ZoneId << 12) | idx) is { } listed)
+            name = listed;
+        w.WideScan[idx] = new WorldState.WideScanMob(idx, lvl, type, dx, dz, name);
     }
 
     // 0x119 GP_SERV_COMMAND_ABIL_RECAST: a full snapshot of ability recasts. Timers[31] @4, each 8 bytes:
@@ -1285,6 +1706,20 @@ public static class PacketParsers
         w.SynthGrade = (sbyte)b[5];      // HQ tier: 0 normal, 1-3 high quality
         w.SynthInProgress = false;       // whatever the outcome, the attempt is over
         string name = res < _synthResult.Length ? _synthResult[res] : res == 12 ? "SuccessDesynth" : res == 13 ? "MustWaitLonger" : res == 14 ? "InterruptedCritical" : $"code{res}";
+        // The game prints the outcome itself from this packet; the server sends no line. Success is system
+        // message 160 plus the quality grade ("You synthesized ..."), item in slot 1 and count in slot 0.
+        if (res == 0 && w.SynthItemNo != 0 && w.SynthGrade is >= 0 and <= 3)
+            w.AddZoneMessage(new ZoneMessage(w.MyId, 0, (ushort)(160 + w.SynthGrade), 0,
+                                             new[] { (int)w.SynthCount, (int)w.SynthItemNo, 0, 0 }, MessageTable.System));
+        // A failure names what broke in BreakNo u16[8]@10, and the game prints system message 164 for each
+        // ("A bronze ingot was lost.", the item in slot 0).
+        if (res == 1 && b.Length >= 26)
+            for (int i = 0; i < 8; i++)
+            {
+                ushort lost = U16(b, 10 + 2 * i);
+                if (lost != 0)
+                    w.AddZoneMessage(new ZoneMessage(w.MyId, 0, 164, 0, new[] { (int)lost, 0, 0, 0 }, MessageTable.System));
+            }
         Log.Info($"[synth] result={name} grade={w.SynthGrade} item={w.SynthItemNo} x{w.SynthCount}");
     }
 
@@ -1308,6 +1743,9 @@ public static class PacketParsers
     static void UpsertInventory(WorldState w, byte container, byte slot, ushort itemId, uint qty)
     {
         var key = (container, slot);
+        // A new item in an empty inventory slot, after the initial listing: what auto-sort answers to.
+        if (container == 0 && itemId is not (0 or 65535) && qty != 0 && w.InventoryReady && !w.Inventory.ContainsKey(key))
+        { w.ItemArrivals++; Log.Info($"[items] arrival #{w.ItemArrivals}: item {itemId} x{qty} into slot {slot}"); }
         if (qty == 0 || itemId == 0) { w.Inventory.Remove(key); w.InventoryQty.Remove(key); }
         else { w.Inventory[key] = itemId; w.InventoryQty[key] = (ushort)qty; }
     }
@@ -1329,6 +1767,189 @@ public static class PacketParsers
         uint qty = U32(b, 4); ushort itemId = U16(b, 12); byte container = b[14], slot = b[15];
         if (itemId == 65535) w.Gil = qty;   // gil balance
         UpsertInventory(w, container, slot, itemId, qty);
+        // Items 513-515 carry their linkshell's id as the first u32 of Attr@17.
+        if (itemId is >= 513 and <= 515 && b.Length >= 21) w.InventoryLinkshellId[(container, slot)] = U32(b, 17);
+        else w.InventoryLinkshellId.Remove((container, slot));
+        // Price@8 is the bazaar price the owner set on this stack.
+        uint price = U32(b, 8);
+        if (price != 0 && qty != 0 && itemId != 0) w.InventoryBazaarPrice[(container, slot)] = price;
+        else w.InventoryBazaarPrice.Remove((container, slot));
+        // Attr@17 is the item's 24-byte extra data, the same blob the server keeps in char_inventory.
+        // Furnishings pack their placement into it and flowerpots their plant, so keep it per slot and
+        // let the caller decode the bytes it understands (WorldState.FurnitureAt, WorldState.PotAt).
+        if (qty == 0 || itemId == 0) w.ItemExtra.Remove((container, slot));
+        else if (b.Length >= 41) w.ItemExtra[(container, slot)] = b.Slice(17, 24).ToArray();
+    }
+
+    // 0x05C PENDINGNUM and 0x05D PENDINGSTR: the parameters a running event asked for, which the event
+    // script reads back as its own variables. 0x05C is eight numbers from 4; 0x05D is nine numbers from 4
+    // and then four 16-byte strings from 40. Both replace the previous set rather than adding to it.
+    static void EventPending(ReadOnlySpan<byte> b, WorldState w, bool withStrings)
+    {
+        int count = withStrings ? 9 : 8;
+        if (b.Length < 4 + count * 4) return;
+        w.EventParams = new int[count];
+        for (int i = 0; i < count; i++) w.EventParams[i] = (int)U32(b, 4 + i * 4);
+        w.EventStrings = System.Array.Empty<string>();
+        if (withStrings && b.Length >= 40 + 64)
+        {
+            var strs = new string[4];
+            for (int i = 0; i < 4; i++) strs[i] = Str(b, 40 + i * 16, 16);
+            w.EventStrings = strs;
+        }
+        Log.Info($"[event] params {string.Join(",", w.EventParams)}"
+                 + (w.EventStrings.Length > 0 ? $" strings {string.Join("|", w.EventStrings)}" : ""));
+    }
+
+    // 0x0BF GP_SERV_COMMAND_REGISTRATION: the server's answer when we register with an entrance NPC
+    // (a battlefield or instance door). Result@6, ActIndex@12.
+    static void EventRegistration(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 16) return;
+        w.RegistrationResult = U16(b, 6);
+        w.RegistrationIndex = U32(b, 12);
+        Log.Info($"[event] registration result {w.RegistrationResult} at index {w.RegistrationIndex}");
+    }
+
+    // 0x082 GUILD_BUY and 0x084 GUILD_SELL: the guild confirming a trade went through. ItemNo@4,
+    // Count@6 (the stock the guild has left, which is what the shop page shows), Trade@7 (how many
+    // changed hands). The guild sends nothing at all when it refuses, so arrival is the success.
+    static void GuildTrade(ReadOnlySpan<byte> b, WorldState w, bool bought)
+    {
+        if (b.Length < 8) return;
+        ushort item = U16(b, 4);
+        w.GuildTradeItem = item;
+        w.GuildTradeCount = b[7];
+        w.GuildTradeBought = bought;
+        var list = bought ? w.GuildSells : w.GuildBuys;
+        for (int i = 0; i < list.Count; i++)
+            if (list[i].Item == item) { list[i] = (item, b[6], list[i].Max, list[i].Price); break; }
+        Log.Info($"[guild] {(bought ? "bought" : "sold")} {b[7]} of {item}, {b[6]} left");
+    }
+
+    // 0x04D GP_SERV_COMMAND_FRAGMENTS: a chunk of the server message. Command@4, Result@5, Kind@6
+    // (1 server message, 2 fishing ranking), Language@7, Timestamp@8, SizeTotal@12, Offset@16,
+    // DataSize@20, then the bytes. Only the server-message kind is read; the fishing ranking shares the
+    // header but packs six 36-byte entries instead of text.
+    static void ServerMessage(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 24 || b[6] != 1) return;
+        int total = (int)U32(b, 12), offset = (int)U32(b, 16), size = (int)U32(b, 20);
+        if (size <= 0 || 24 + size > b.Length) return;
+        if (offset == 0) w.ServerMessage = "";
+        w.ServerMessage += Str(b, 24, size);
+        w.ServerMessageTotal = total;
+        Log.Info($"[servmes] {offset}+{size} of {total}");
+    }
+
+    // 0x0E1 GP_SERV_COMMAND_GROUP_CHECKID: GroupID@4, the id our party is known by. Answer to our 0x078.
+    static void GroupId(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 8) return;
+        w.GroupId = U32(b, 4);
+        Log.Info($"[party] group id {w.GroupId}");
+    }
+
+    // 0x059 GP_SERV_COMMAND_FRIENDPASS: the world pass the server minted for us. LeftNum@4, LeftDays@8,
+    // PassPop@12, String@16 (16 bytes, the pass itself), Type@32.
+    static void WorldPassReply(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 32) return;
+        w.WorldPass = Str(b, 16, 16);
+        w.WorldPassesLeft = (int)U32(b, 4);
+        w.WorldPassDaysLeft = (int)U32(b, 8);
+        Log.Info($"[worldpass] '{w.WorldPass}' ({w.WorldPassesLeft} left, {w.WorldPassDaysLeft} days)");
+    }
+
+    // 0x008 GP_SERV_COMMAND_ENTERZONE: EnterZoneTbl@4, 48 bytes = one bit per zone id (little-endian bit
+    // order within each byte), set for every zone this character has entered.
+    static void ZonesVisited(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 52) return;
+        w.ZonesVisited.Clear();
+        for (int zone = 0; zone < 384; zone++)
+            if ((b[4 + (zone >> 3)] & (1 << (zone & 7))) != 0) w.ZonesVisited.Add((ushort)zone);
+        Log.Info($"[zones] visited {w.ZonesVisited.Count}");
+    }
+
+    // 0x05A GP_SERV_COMMAND_MOTIONMES: an emote, ours or anyone's in range. CasUniqueNo@4,
+    // TarUniqueNo@8, CasActIndex@12, TarActIndex@14, MesNum@16 (the emote), Param@18, Mode@22
+    // (0 motion and text, 1 text only, 2 motion only). The sentence comes from the emote bank, two
+    // entries per emote: 2n aimed at someone ("waves to the Goblin."), 2n+1 alone ("waves.").
+    static void MotionMes(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 23) return;
+        uint caster = U32(b, 4), target = U32(b, 8);
+        ushort emote = U16(b, 16);
+        byte mode = b[22];
+        w.LastEmote = (caster, target, emote, mode);
+        w.LastEmoteParam = U16(b, 18);   // the job for a job emote (74)
+        if (mode != 1) w.EmoteSerial++;   // mode 1 is text only: no motion
+        if (mode == 2) return;   // motion only: nothing to print
+        bool aimed = target != 0 && target != caster;
+        w.AddZoneMessage(new ZoneMessage(caster, U16(b, 12), (ushort)(emote * 2 + (aimed ? 0 : 1)), mode,
+                                         System.Array.Empty<int>(), MessageTable.Emote, aimed ? target : 0));
+    }
+
+    // 0x0C9 GP_SERV_COMMAND_EQUIP_INSPECT: the answer to /check on another player, in two shapes told
+    // apart by OptionFlag@10. 0x01 is the general page (linkshell item@14, its name@16, colour@32, main
+    // and sub job@34, their levels@36, master level@39); 0x03 is the gear, EquipCount@11 then that many
+    // 28-byte entries from @12, each ItemNo@+0 and the equipment slot@+2.
+    static void EquipInspect(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 11) return;
+        uint id = U32(b, 4);
+        if (w.InspectId != id) { w.InspectId = id; w.InspectGear.Clear(); w.InspectLinkshell = ""; }
+        if (b[10] == 0x03)
+        {
+            int count = b[11];
+            for (int i = 0; i < count && 12 + i * 28 + 3 <= b.Length; i++)
+            {
+                int o = 12 + i * 28;
+                ushort item = U16(b, o);
+                if (item != 0) w.InspectGear[b[o + 2]] = item;
+            }
+            Log.Info($"[check] {id} wears {w.InspectGear.Count} pieces");
+            return;
+        }
+        if (b.Length < 40) return;
+        w.InspectMainJob = b[34]; w.InspectSubJob = b[35];
+        w.InspectMainLevel = b[36]; w.InspectSubLevel = b[37];
+        w.InspectMasterLevel = b.Length > 39 ? b[39] : (byte)0;
+        if (b.Length >= 32) w.InspectLinkshell = Str(b, 16, 16);
+        Log.Info($"[check] {id} job {b[34]}{b[36]}/{b[35]}{b[37]}");
+    }
+
+    // 0x026 GP_SERV_COMMAND_ITEM_SUBCONTAINER: what a mannequin is wearing. IsUsed@4, Category@5,
+    // ItemIndex@6, RaceHair@10, then head, body, hands, legs, feet, main, sub, range as u16 from 12.
+    // Each model id carries its slot in the high nibble (head +0x1000 .. range +0x8000); we strip it and
+    // keep the eight in the order the 0x03B request numbers them, so a piece index indexes this array.
+    static void ItemSubcontainer(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 28) return;
+        var key = (b[5], b[6]);
+        if (b[4] == 0) { w.MannequinLook.Remove(key); return; }
+        w.MannequinLook[key] = new[]
+        {
+            (ushort)(U16(b, 22) - 0x6000), (ushort)(U16(b, 24) - 0x7000), (ushort)(U16(b, 26) - 0x8000),
+            (ushort)(U16(b, 12) - 0x1000), (ushort)(U16(b, 14) - 0x2000), (ushort)(U16(b, 16) - 0x3000),
+            (ushort)(U16(b, 18) - 0x4000), (ushort)(U16(b, 20) - 0x5000),
+        };
+        Log.Info($"[mannequin] container {b[5]} slot {b[6]} dressed");
+    }
+
+    // 0x0FA GP_SERV_COMMAND_MYROOM_OPERATION: the reply to every Mog House furniture and gardening
+    // request. ItemNo@4, Result@6, ItemIndex@9, Category@10. Result 0 Ok, 1 PlantAdd, 2 PlantCheck,
+    // 3 PlantCrop, 4 PlantStop, 5 Layout, 6 Bankin, 7 End. The item's new state arrives separately in
+    // a 0x020, so this packet only says which request the server honoured.
+    static void MyroomOperation(ReadOnlySpan<byte> b, WorldState w)
+    {
+        if (b.Length < 11) return;
+        w.MyroomResultItem = U16(b, 4);
+        w.MyroomResultSlot = b[9];
+        w.MyroomResultContainer = b[10];
+        w.MyroomResult = b[6];
+        Log.Info($"[myroom] result={b[6]} item={w.MyroomResultItem} container={b[10]} slot={b[9]}");
     }
 
     // 0x04C GP_SERV_COMMAND_AUC: the server's reply to our 0x04E Bid. Command@4, Result@6, ItemNo@12.
@@ -1371,6 +1992,9 @@ public static class PacketParsers
         byte result = b.Length > 12 ? b[12] : (byte)1;   // short packet: assume the old behaviour
         w.DboxResult = (tag << 8) | result;
         if (result == 0x01) w.DboxAck = tag;
+        // A Check on the incoming box answers with the number of new parcels waiting in ResParam2@14; the
+        // client then pulls each one into a free slot with Recv.
+        if (b[4] == 0x05 && b[5] == 1 && result == 0x01 && b.Length > 14) w.DboxNewCount = b[14];
 
         // The LONG form (0x58 bytes) carries the slot itself, which is the only way to list the box.
         // Inside the union at 16: Stat@16, then the sixteen-byte name at 20, then ItemNo@48 and Stack@56.
@@ -1379,9 +2003,14 @@ public static class PacketParsers
         if (b.Length < 0x58) return;
         int slot = b[6];
         if (slot is < 0 or > 7) return;
-        var box = (sbyte)b[5] == 0 ? w.DboxIn : w.DboxOut;
+        // BoxNo is the server's GP_CLI_COMMAND_PBX_BOXNO: 1 incoming, 2 outgoing.
+        var box = b[5] == 1 ? w.DboxIn : b[5] == 2 ? w.DboxOut : null;
+        if (box is null) return;
         ushort item = U16(b, 48);
-        if (item == 0) { box[slot] = (0, 0, "", 0); return; }   // an emptied slot
+        // A successful Get (0x0A), Clear (0x0B) or Reject (0x09) still names the item, but the slot is now
+        // empty: the parcel went to the inventory or back to its sender.
+        bool removed = b[4] is 0x09 or 0x0A or 0x0B && b[12] == 0x01;
+        if (item == 0 || removed) { box[slot] = (0, 0, "", 0); return; }   // an emptied slot
         box[slot] = (item, U32(b, 56), Str(b, 20, 16), U32(b, 16));
     }
 
@@ -1399,23 +2028,25 @@ public static class PacketParsers
         }
     }
 
-    // Skill id -> display name (server SKILLTYPE enum), for skill-up logging.
-    static readonly Dictionary<int, string> _skillNames = new()
+    static string SkillName(int id) => Skills.Name(id);
+
+    // 0x041 GP_SERV_COMMAND_BLACK_LIST: SAVE_BLACK List[12]@4 (ID u32, Name[16], 20 bytes each), Stat@244
+    // (bit 0 start the list afresh, bit 1 last packet), Num@245.
+    static void BlackList(ReadOnlySpan<byte> b, WorldState w)
     {
-        // melee/ranged (1-31)
-        [1] = "H2H", [2] = "Dagger", [3] = "Sword", [4] = "GreatSword", [5] = "Axe", [6] = "GreatAxe",
-        [7] = "Scythe", [8] = "Polearm", [9] = "Katana", [10] = "GreatKatana", [11] = "Club", [12] = "Staff",
-        [25] = "Archery", [26] = "Marksmanship", [27] = "Throwing", [28] = "Guard", [29] = "Evasion",
-        [30] = "Shield", [31] = "Parry",
-        // magic (32-45)
-        [32] = "Divine", [33] = "Healing", [34] = "Enhancing", [35] = "Enfeebling", [36] = "Elemental",
-        [37] = "Dark", [38] = "Summoning", [39] = "Ninjutsu", [40] = "Singing", [41] = "StringInstr",
-        [42] = "WindInstr", [43] = "BlueMagic", [44] = "Geomancy", [45] = "Handbell",
-        // crafts (48-56)
-        [48] = "Fishing", [49] = "Woodworking", [50] = "Smithing", [51] = "Goldsmithing",
-        [52] = "Clothcraft", [53] = "Leathercraft", [54] = "Bonecraft", [55] = "Alchemy", [56] = "Cooking",
-    };
-    static string SkillName(int id) => _skillNames.TryGetValue(id, out var n) ? n : $"skill{id}";
+        if (b.Length < 246) return;
+        int num = Math.Min((int)b[245], 12);
+        lock (w.Blacklist)
+        {
+            if ((b[244] & 0x01) != 0) w.Blacklist.Clear();
+            for (int i = 0; i < num; i++)
+            {
+                string n = Str(b, 4 + i * 20 + 4, 16);
+                if (n.Length > 0 && !w.Blacklist.Contains(n)) w.Blacklist.Add(n);
+            }
+        }
+        w.BlacklistKnown = true;
+    }
 
     static void BattleMessage(ReadOnlySpan<byte> b, WorldState w)
     {
@@ -1427,7 +2058,7 @@ public static class PacketParsers
         if (msg != 0)
             w.AddZoneMessage(new ZoneMessage(U32(b, 4), U16(b, 20), msg, b[26],
                                              new[] { (int)data, (int)data2, 0, 0 },
-                                             Table: MessageTable.Battle));
+                                             Table: MessageTable.Battle, Target: tar));
         // SKILL_GAIN (38): "<target>'s <skill> skill rises X points." param=skillID, value=amount (0.1-level
         // units). Fires on every weapon/magic/craft skill-up; accumulate so brains can report gains.
         if (msg == 38 && data < 64)
@@ -1465,8 +2096,57 @@ public static class PacketParsers
     {
         if (b.Length < 38) return;
         ushort port = U16(b, 36);
-        if (!_questLogName.TryGetValue(port, out var name)) return; // a mission-log variant (not a quest port)
+        // Port 0xFFFF is the other shape of this packet: the CURRENT mission of each storyline rather than a
+        // bitmap. Same 40 bytes, so the port is what tells them apart.
+        if (port == 0xFFFF)
+        {
+            if (b.Length < 36) return;
+            uint nation = U32(b, 4);
+            if (nation < 3) w.CurrentMission[(int)nation] = (int)U32(b, 8);   // 0 San d'Oria, 1 Bastok, 2 Windurst
+            w.CurrentMission[3] = (int)U32(b, 12);                            // Zilart
+            w.CurrentMission[6] = (int)U32(b, 16);                            // Chains of Promathia
+            ushort addons = U16(b, 24);
+            w.CurrentMission[9] = addons & 0xF;                               // ACP
+            w.CurrentMission[10] = (addons >> 4) & 0xF;                       // AMK
+            w.CurrentMission[11] = (addons >> 8) & 0xF;                       // ASA
+            // The server offsets these two on the way out (0x056_mission.cpp), so undo it to get the real
+            // mission number: SoA is current * 2 + 0x6E and RoV is current + 0x6C.
+            uint soa = U32(b, 28), rov = U32(b, 32);
+            w.CurrentMission[12] = soa >= 0x6E ? (int)((soa - 0x6E) / 2) : 0;
+            w.CurrentMission[13] = rov >= 0x6C ? (int)(rov - 0x6C) : 0;
+            w.MissionLogKnown = true;
+            return;
+        }
+        // Completed missions arrive as bitmaps on their own ports (MissionComplete in the server's enum).
+        if (port is 0x30 or 0x38 or 0xD0 or 0xD8)
+        {
+            w.MissionComplete[port] = b.Slice(4, 32).ToArray();
+            w.MissionLogKnown = true;
+            return;
+        }
+        if (!_questLogName.TryGetValue(port, out var name)) return; // a port we do not read yet
         var bits = b.Slice(4, 32).ToArray();
+        // The Aht Urhgan ports carry missions in their upper half (0x056_mission_other.cpp): the active port's
+        // Data[4..7] are the current Assault, ToAU, WoTG and Campaign missions, the completed port's Data[4..7]
+        // the completed Assault bitmap. Read as quests they made up Aht Urhgan quests 128 to 255.
+        if (port is 0x80 or 0xC0)
+        {
+            if (port == 0x80)
+            {
+                w.CurrentMission[7] = (int)U32(b, 20);   // Assault
+                w.CurrentMission[4] = (int)U32(b, 24);   // Treasures of Aht Urhgan
+                w.CurrentMission[5] = (int)U32(b, 28);   // Wings of the Goddess
+                w.CurrentMission[8] = (int)U32(b, 32);   // Campaign
+            }
+            else
+            {
+                var assault = new byte[32];
+                b.Slice(20, 16).CopyTo(assault);
+                w.MissionComplete[port] = assault;
+            }
+            w.MissionLogKnown = true;
+            System.Array.Clear(bits, 16, 16);
+        }
         w.QuestLog[port] = bits;
         var set = new List<int>();
         for (int n = 0; n < 256; n++) if ((bits[n >> 3] & (1 << (n & 7))) != 0) set.Add(n);
@@ -1478,8 +2158,10 @@ public static class PacketParsers
     static void CliStatus(ReadOnlySpan<byte> b, WorldState w)
     {
         if (b.Length < 14) return;
-        w.MaxHp = (int)U32(b, 4);
-        w.MaxMp = (int)U32(b, 8);
+        int hpmax = (int)U32(b, 4), mpmax = (int)U32(b, 8);
+        if (hpmax != w.MaxHp || mpmax != w.MaxMp) Log.Always($"[clistatus] max HP {hpmax} MP {mpmax} (was {w.MaxHp}/{w.MaxMp})");
+        w.MaxHp = hpmax;
+        w.MaxMp = mpmax;
         w.MainJob = b[12];
         w.MainJobLevel = b[13];
         if (b.Length >= 20)
@@ -1492,5 +2174,21 @@ public static class PacketParsers
         // server GP_SERV_COMMAND_CLISTATUS struct, anchored on our proven hpmax@4..exp@16/18 fields. Nation
         // drives the ENGINE's nursery/home-city selection (fleet chars are born in RANDOM nations).
         if (b.Length > 80) { w.BindZone = U16(b, 74); w.NationId = b[80]; }
+        if (b.Length > 74)
+        {
+            for (int i = 0; i < 7; i++) w.StatBonus[i] = (short)U16(b, 34 + i * 2);
+            w.Attack = (short)U16(b, 48); w.Defense = (short)U16(b, 50);
+            w.Title = U16(b, 68); w.Rank = U16(b, 70); w.RankPoints = U16(b, 72);
+        }
+        if (b.Length > 84) w.ItemLevel = b[84];
+        if (b.Length > 101) { w.MasteryJob = b[100]; w.MasterLevel = b[101]; }
+        // unity_info u32@88: leader (1..11) in bits 0-4, the unity's rank in 5-9, accolades in 10-26.
+        if (b.Length >= 92)
+        {
+            uint u = U32(b, 88);
+            w.UnityLeader = (byte)(u & 0x1F);
+            w.UnityRank = (byte)((u >> 5) & 0x1F);
+            w.UnityAccolades = (int)((u >> 10) & 0x1FFFF);
+        }
     }
 }

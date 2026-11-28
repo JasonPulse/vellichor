@@ -11,6 +11,7 @@ public sealed class MenuEntry
     public string Label = "";
     public string? Detail;          // BBCode shown in the detail pane while highlighted
     public Action? Confirm;         // invoked on Enter / click
+    public Action<int>? Adjust;     // Left / Right on the row (-1 / +1), for a value that steps both ways
     public bool Enabled = true;
 
     public MenuEntry() { }
@@ -31,6 +32,12 @@ public sealed class MenuContext
     public Action<byte, byte, uint> DropItem = (_, _, _) => { };        // (container, slot, qty): discard
     public Action<byte, byte, byte, uint> MoveItem = (_, _, _, _) => { }; // (fromContainer, fromSlot, toContainer, qty)
     public Action<byte> SortBag = _ => { };   // sort + merge stacks in a container
+    public Action RequestCurrencies = () => { }; // ask the server for both currency blocks
+    public Action RequestConquest = () => { };   // ask the server for the conquest standings
+    /// Take the next line typed in the chat box for something other than chat (a search comment), with
+    /// a prompt shown in the chat log. The callback gets the line.
+    public Action<string, Action<string>> CaptureNextLine = (_, _) => { };
+    public Action<string, uint> SetSearchComment = (_, _) => { };
     // Equip an inventory item into an equipment slot: (equipSlot 0-15, container id, inventory slot).
     public Action<int, byte, byte> EquipGear = (_, _, _) => { };
     public Action<int> SaveGearSet = _ => { };   // capture current gear into set N
@@ -44,30 +51,62 @@ public sealed class MenuContext
     public Action CloseShop = () => { };       // clear the shop + release the NPC event
     public Action InviteTarget = () => { };    // invite the current target (a player) to the party
     public Action LeaveParty = () => { };      // leave the current party
+    public Action DisbandParty = () => { };    // dissolve the party you lead (trusts are released too)
+    public Action<string> KickMember = _ => { }; // remove a player from the party you lead, by name
+    public Action RequestPartyList = () => { }; // ask the server to resend the party list
+    public Action<uint> ToggleConfig = _ => { }; // flip one PlayerConfig flag (seek party, anon, ...)
+    public Action<byte> SetPartyLanguages = _ => { };
     public Action<ushort> CancelBuff = _ => { }; // cancel a cancellable status effect by its id (ids run past 255)
     public Action<byte> DoEmote = _ => { };    // play an emote by id (targets the current target if any)
     public Action<byte> DoJobEmote = _ => { };  // play the job emote for a job id
     public Action Sit = () => { };             // toggle sit / stand
     public Action Widescan = () => { };        // request a widescan/tracking sweep (0x0F4)
-    public Action TradeRequest = () => { };    // open a trade with the current target (player or NPC)
+    public Action<ushort> TrackStart = _ => { }; // track a Wide Scan entry by its index (0x0F5)
+    public Action TrackEnd = () => { };          // stop tracking (0x0F6)
+    public Action TradeRequest = () => { };    // open a trade window with the current target (a player)
+    public Action<IReadOnlyList<(byte Slot, uint Qty)>> TradeNpc = _ => { }; // hand items to the targeted NPC (0x036)
     public Action<uint> TradeRespond = _ => { }; // 0 accept, 1 cancel, 2 confirm, 3 unconfirm
     public Action<ushort, byte, uint> TradeOffer = (_, _, _) => { }; // (itemId, invSlot, qty) -> next trade slot
     public Action<bool> GuildRequest = _ => { };          // true = sell list, false = buy list
     public Action<ushort, byte, byte, bool> GuildTrade = (_, _, _, _) => { }; // (item, slot, qty, buying)
     public Action<byte, bool> PoolLot = (_, _) => { };   // (pool slot, true = lot / false = pass)
-    public Action<byte> Delivery = _ => { };          // delivery-box command (see EntityBridge.DeliveryCommand)
-    public Action<byte, sbyte> DeliverySlot = (_, _) => { };  // (command, slot): the same, aimed at one slot
-    public Action<byte, byte, bool> EquipLinkshell = (_, _, _) => { }; // (invSlot, container, equip)
+    public Action DeliveryOpen = () => { };           // open the incoming box and pull in new parcels
+    public Action<sbyte> DeliveryTake = _ => { };     // take the parcel in this slot into the inventory
+    public Action<sbyte> DeliveryReturn = _ => { };   // send the parcel in this slot back to its sender
+    public Action DeliveryClose = () => { };
+    public Action DeliveryOpenSend = () => { };                      // open and list the outgoing box
+    public Action<sbyte> DeliveryTakeBack = _ => { };               // take back an unsent parcel
+    public Action<sbyte, byte, int, string> DeliverySend = (_, _, _, _) => { }; // (box slot, inventory slot, qty, recipient)
+    public Action<byte, byte, bool, byte> EquipLinkshell = (_, _, _, _) => { }; // (invSlot, container, equip, linkshell 1 or 2)
+    public Action<byte, string> CreateLinkshell = (_, _) => { };   // (New Linkshell's slot, name)
+    public Action<byte> MakeLinkpearl = _ => { };                  // from linkshell 1 or 2
+    public Action<bool, int, string> LinkshellMessage = (_, _, _) => { }; // (set, slot 0 or 1, text)
     public Action BazaarBrowse = () => { };    // browse the current target's bazaar
     public Action<byte> BazaarBuy = _ => { };  // buy one of a browsed bazaar slot
-    public Action BazaarOpen = () => { };      // open your own bazaar
-    public Action BazaarClose = () => { };     // close your own bazaar
+    public Action BazaarOpen = () => { };      // finish setting prices and open your bazaar
+    public Action BazaarExit = () => { };      // leave the bazaar being browsed
+    public Action BazaarSetPrices = () => { }; // shut your bazaar to set prices
+    public Action<byte, uint> BazaarPrice = (_, _) => { };   // (inventory slot, price; 0 removes)
+    public Action<string> SetBazaarMessage = _ => { };
+    public Action<int> MarkKeyItemSeen = _ => { }; // mark a key item examined
+    public Action RequestEmoteList = () => { };    // ask which job and chair emotes are unlocked
+    public Action RequestBlacklist = () => { };
+    public Action<string, bool> EditBlacklist = (_, _) => { }; // (name, add)
+    // (craft 1 Woodworking..8 Cooking, your level in it, mode 1 sample / 2 list / 3 materials, page, index, rank)
+    public Action<ushort, ushort, ushort, ushort, ushort, ushort> RequestRecipe = (_, _, _, _, _, _) => { };
+    public Action<ushort> RoeTake = _ => { };     // take a Record of Eminence
+    public Action<ushort> RoeDrop = _ => { };     // drop a taken record
+    public Action<ushort> RoeClaim = _ => { };    // claim a finished record's reward (one the server could not pay out)
     public Action AuctionOpen = () => { };     // open the AH menu + pull your sale slots
     public Action<ushort, uint, bool> AuctionBid = (_, _, _) => { }; // (item id, price, stack) bid/buy out
     public Action<byte, uint, bool> AuctionSell = (_, _, _) => { };  // (inventory slot, ask price, stack)
     public Action<byte> AuctionCancel = _ => { };                    // pull one of your listings back
     public Action<ushort, bool> SpendMerit = (_, _) => { };  // (merit id, raise) buy or refund one merit
-    public Action<bool> SetMeritMode = _ => { };             // false = experience, true = limit points
+    public Action<bool> SetMeritMode = _ => { };
+    public Action<int, byte, bool> SetBluSpell = (_, _, _) => { };   // (slot 0-19, spell id - 512, add)
+    public Action RequestUnityMenu = () => { };   // ask for the Unity standings (0x116)
+    public Action<bool> UnityChat = _ => { };     // join or leave Unity chat (0x118)
+    public Action<int, byte, bool> SetAutomatonPart = (_, _, _) => { }; // (0 head, 1 frame, 2-13 attachment; part id; add)             // false = experience, true = limit points
     public Action<ushort> SpendJobPoint = _ => { };          // buy one level of a job point gift
     public Action RequestJobPoints = () => { };              // ask the server for the job point tables
 
@@ -109,6 +148,23 @@ public sealed class MenuContext
     public Action CycleWindowSize = () => { };  // next window-size preset (persisted)
     public Action CycleWindowMode = () => { };  // windowed / borderless / fullscreen (persisted)
     public Action ResetHud = () => { };         // reset all HUD element positions to default
+    // Mog House. Every one of these is refused by the server unless you are standing in your own room.
+    public Action<byte, ushort> MogCommand = (_, _) => { };   // 0x0CB: 1 open, 2 close, 5 remodel (style)
+    public Action<byte> MogExit = _ => { };                 // leave the Mog House (0x05E zmrq, exit mode)
+    // Place a furnishing: (itemId, container, slot, second floor, col, level, row, rotation).
+    public Action<ushort, byte, byte, bool, byte, byte, byte, byte> MogPlace = (_, _, _, _, _, _, _, _) => { };
+    public Action<ushort, byte, byte> MogStore = (_, _, _) => { };   // take a placed piece back into the bag
+    public Action MogLayoutDone = () => { };                 // tell the server we stopped rearranging
+    // Gardening: (pot item, pot container, pot slot) plus, for Add, the seed or crystal being fed.
+    public Action<ushort, byte, byte, ushort, byte, byte> MogPlantAdd = (_, _, _, _, _, _) => { };
+    public Action<ushort, byte, byte> MogPlantCheck = (_, _, _) => { };
+    public Action<ushort, byte, byte, bool> MogPlantCrop = (_, _, _, _) => { };
+    public Action<ushort, byte, byte> MogPlantStop = (_, _, _) => { };
+
+    // Mannequins (0x03B): dress one piece from a Storage slot, or strip the whole thing.
+    public Action<byte, byte, byte, byte, bool> MannequinDress = (_, _, _, _, _) => { };
+    public Action<byte, byte> MannequinStrip = (_, _) => { };
+
     public Action Logout = () => { };
     public MenuManager Manager = null!;
 }
@@ -164,6 +220,21 @@ public partial class MenuPanel : PanelContainer
 
     protected virtual void Populate() { }
 
+    /// Pages that only show state (skills, job levels) opt in to being rebuilt once a second, so a page opened
+    /// before the server's data arrived fills in when it does, as retail's do. Menus whose Populate asks the
+    /// server for something must not opt in.
+    protected virtual bool LiveRefresh => false;
+    private double _sinceRefresh;
+
+    public override void _Process(double delta)
+    {
+        if (!LiveRefresh) return;
+        _sinceRefresh += delta;
+        if (_sinceRefresh < 1.0) return;
+        _sinceRefresh = 0;
+        Populate();
+    }
+
     protected void SetTitle(string t) { TitleText = t; if (_title is not null) _title.Text = t; }
 
     protected void SetEntries(IEnumerable<MenuEntry> entries)
@@ -174,8 +245,22 @@ public partial class MenuPanel : PanelContainer
         // looks identical to a working one in a screenshot.
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_MENU") is { Length: > 0 })
             GD.Print($"[menu] {TitleText}: {_entries.Count} entries");
+        // Same rows as before (a refresh): update them in place and keep the cursor where the player left it.
+        if (_buttons.Count == _entries.Count && _buttons.Count > 0)
+        {
+            for (int k = 0; k < _entries.Count; k++)
+            {
+                _labels[k] = _entries[k].Label;
+                _buttons[k].Disabled = !_entries[k].Enabled;
+            }
+            RefreshCursor();
+            UpdateDetail();
+            return;
+        }
         foreach (var c in _list.GetChildren()) c.QueueFree();
         _buttons.Clear();
+        // Labels have to go with their buttons; left in place, a rebuilt menu drew the previous rows' text.
+        _labels.Clear();
         int idx = 0;
         foreach (var e in _entries)
         {
@@ -205,6 +290,7 @@ public partial class MenuPanel : PanelContainer
         if (_buttons.Count == 0) return;
         int next = FirstEnabled(Cursor + delta, delta == 0 ? 1 : delta);
         if (next < 0) return;
+        if (next != Cursor) MenuSound.Play(MenuSound.Move);
         SetCursor(next);
         FocusCursor();
     }
@@ -237,10 +323,50 @@ public partial class MenuPanel : PanelContainer
 
     public void Confirm()
     {
-        if (Cursor >= 0 && Cursor < _entries.Count && _entries[Cursor].Enabled) _entries[Cursor].Confirm?.Invoke();
+        if (Cursor >= 0 && Cursor < _entries.Count && _entries[Cursor].Enabled && _entries[Cursor].Confirm is { } act)
+        {
+            MenuSound.Play(MenuSound.Pick);
+            act();
+        }
+        else MenuSound.Play(MenuSound.Error);
+    }
+
+    /// Step the cursor row's value, if it has one. False when the row has no Adjust.
+    public bool AdjustCursor(int delta)
+    {
+        if (Cursor < 0 || Cursor >= _entries.Count || !_entries[Cursor].Enabled || _entries[Cursor].Adjust is not { } adj) return false;
+        adj(delta);
+        return true;
     }
 
     public virtual void OnBack() => Manager.Back();
+
+    /// Confirm the first enabled row whose label starts with the text, as Enter on it would. False when
+    /// there is none. Used by the live test hook to drive menus the way a player does.
+    public bool Pick(string labelStart)
+    {
+        // "~text" matches anywhere in the label instead of at its start.
+        bool anywhere = labelStart.StartsWith('~');
+        string want = anywhere ? labelStart[1..] : labelStart;
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            string label = _entries[i].Label.TrimStart();
+            bool hit = anywhere ? label.Contains(want, StringComparison.OrdinalIgnoreCase)
+                                : label.StartsWith(want, StringComparison.OrdinalIgnoreCase);
+            if (_entries[i].Enabled && hit) { Cursor = i; _entries[i].Confirm?.Invoke(); return true; }
+        }
+        return false;
+    }
+
+    /// Every row the top menu is showing, disabled ones marked. Used when a Pick misses, so a test log says
+    /// what was actually on screen instead of only that nothing matched.
+    public string RowsForDiag()
+    {
+        var sb = new System.Text.StringBuilder();
+        for (int i = 0; i < _entries.Count; i++)
+            sb.Append(i == 0 ? "" : " | ").Append(_entries[i].Enabled ? "" : "(off) ").Append(_entries[i].Label.Trim());
+        return sb.ToString();
+    }
 
     private int FirstEnabled(int start, int dir)
     {
@@ -327,8 +453,10 @@ public partial class MenuManager : CanvasLayer
         {
             case Key.Up: top.Move(-1); break;
             case Key.Down: top.Move(1); break;
+            case Key.Right when top.AdjustCursor(1): break;   // a value row steps instead
+            case Key.Left when top.AdjustCursor(-1): break;
             case Key.Right or Key.Enter or Key.KpEnter: top.Confirm(); break;   // Right/Enter = into / confirm
-            case Key.Left or Key.Escape or Key.Backspace: top.OnBack(); break;  // Left/Esc = back / cancel
+            case Key.Left or Key.Escape or Key.Backspace: MenuSound.Play(MenuSound.Cancel); top.OnBack(); break;  // Left/Esc = back / cancel
             default: return;
         }
         GetViewport().SetInputAsHandled(); // keyboard-only: fully consume nav so the game never also reacts

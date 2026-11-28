@@ -18,7 +18,8 @@ public sealed class WorldState
     public long SelfGroupListMs; // last 0x0DD group_list entry about SELF — the server refreshes the roster on
                                  // leave/disband, so a self entry NOT followed by a member's re-listing means
                                  // that member left the party (disband detection, event-driven)
-    public int MaxHp, MaxMp;    // from 0x01b job_info
+    public int MaxHp, MaxMp;    // from 0x061 clistatus: the real maximum, gear and food included
+    public int BaseMaxHp, BaseMaxMp; // from 0x01b job_info: health.maxhp, the maximum before any bonus
     public uint Hp, Mp, Tp;     // current absolute values (from 0x0DF group_attr); TP 0-3000
     public uint Gil;            // gil balance (from the item-65535 entry in 0x01F/0x020)
     public byte MainJob, MainJobLevel, SubJob, SubJobLevel;
@@ -28,6 +29,18 @@ public sealed class WorldState
     public ushort ExpNow, ExpNext;   // exp into current level / exp needed to ding (from 0x061 CLISTATUS)
     public byte NationId = 255;      // 0=San d'Oria 1=Bastok 2=Windurst (0x061 @80; 255 = not yet received)
     public ushort BindZone;          // home-point zone (0x061 BindZoneNo @74)
+    // The rest of 0x061 CLISTATUS that the Status > Profile page shows (offsets from the server's struct,
+    // counted from the same header the fields above are read with).
+    // Total play time from 0x00A (seconds, as of that zone-in) and when it arrived; /playtime adds the rest.
+    public uint PlayTimeSeconds;
+    public long PlayTimeAtMs;
+    public ushort Title, Rank, RankPoints;      // designation@68, rank@70, rankbar@72
+    public short Attack, Defense;               // atk@48, def@50
+    public readonly short[] StatBonus = new short[7]; // bp_adj[7]@34: gear and effect bonuses on top of Stats
+    public byte ItemLevel;                      // highest_ilvl@84
+    public byte MasteryJob, MasterLevel;        // mastery_info job_no@100, job_lv@101
+    public byte MasteryRank;                    // 0x01B mastery_rank
+    public byte[] MasterLevels = new byte[24];  // 0x01B: master level per job id
     public readonly ushort[] Stats = new ushort[7]; // STR,DEX,VIT,AGI,INT,MND,CHR (base)
     public byte Hpp, Mpp;       // HP%/MP% (0x037 / 0x0DF)
     public byte ServerStatus;   // animation/status (idle, engaged, dead, ...) from 0x037
@@ -135,30 +148,85 @@ public sealed class WorldState
     // Full chat log (ALL kinds) for a graphical client's chat window. Bounded ring. The receive
     // thread appends; UI readers should snapshot defensively (it can race like Entities).
     public readonly List<ChatLine> ChatLog = new();
+    [System.ThreadStatic] private static int _textDepth;
+    /// Bumps on every line added. The log is capped, so its Count stops changing once full; a renderer
+    /// watches this instead to know a new line arrived.
+    public long ChatSeq;
     public void AddChat(byte kind, string sender, string msg, long ms)
     {
+        // Every log line passes the addon text chain here, so a hook sees server chat, system lines and
+        // lines an addon printed alike. A hook that prints from inside the chain (timestamp echoing, a
+        // filter logging what it hid) lands in the log directly instead of recursing back through it.
+        msg = ChatModes.Format(kind, sender, msg);
+        if (Net.TextHooks.HasIncoming && _textDepth == 0)
+        {
+            _textDepth++;
+            try
+            {
+                var e = Net.TextHooks.RunIncoming(kind, msg);
+                if (e.Blocked) return;
+                kind = (byte)e.ModeModified; msg = e.Modified;
+            }
+            finally { _textDepth--; }
+        }
         ChatLog.Add(new ChatLine(kind, sender, msg, ms));
         if (ChatLog.Count > 256) ChatLog.RemoveRange(0, ChatLog.Count - 256);
+        ChatSeq++;
     }
 
     // Combat feedback stream for a graphical client: floating damage/heal/miss numbers over the target.
     // Kind: 0=damage, 1=heal, 2=miss. Monotonic Seq lets a renderer spawn only NEW events. Additive —
     // bots ignore this; the receive thread appends (snapshot defensively). Bounded ring.
     // Actor and Category let the renderer animate the attacker as well as the target: Category is the
-    // action packet's cmd_no (1 melee round, 3 weaponskill, 4 magic, 6 ranged, 11 mob skill).
+    // action packet's cmd_no (1 melee round, 2 ranged, 3 weaponskill, 4 magic, 6 job ability, 11 mob skill).
+    // Kind: 0 damage, 1 heal, 2 miss, 3 an action with no number (only its effect plays).
+    /// Result: the 0x028 result entry this event came from (reaction, animation, added effect ...), which the
+    /// client's effect schedulers branch on; null for events made from other packets.
     public readonly record struct CombatFxEvent(uint Target, int Amount, byte Kind, long Ms, long Seq,
-                                                uint Actor = 0, int Category = 0, uint ActionId = 0);
+                                                uint Actor = 0, int Category = 0, uint ActionId = 0, int Message = 0,
+                                                ActionResult? Result = null);
     public readonly List<CombatFxEvent> CombatFx = new();
     private long _combatFxSeq;
     public void AddCombatFx(uint target, int amount, byte kind, long ms, uint actor = 0, int category = 0,
-                            uint actionId = 0)
+                            uint actionId = 0, int message = 0, ActionResult? result = null)
     {
-        CombatFx.Add(new CombatFxEvent(target, amount, kind, ms, ++_combatFxSeq, actor, category, actionId));
+        CombatFx.Add(new CombatFxEvent(target, amount, kind, ms, ++_combatFxSeq, actor, category, actionId, message, result));
         if (CombatFx.Count > 128) CombatFx.RemoveRange(0, CombatFx.Count - 128);
     }
 
     // Active NPC event/cutscene/menu (from 0x32/0x34). Needed to respond (0x5B EVENTEND).
     public bool EventActive;
+
+    /// Out of the event: the server released it (0x052 mode 0 or 2), or the client ended it with 0x05B mode 0,
+    /// which the server answers only with mode 1 (receive-pending), never a release (LandSandBoat 0x05b_eventend
+    /// process), so the client clears it itself as retail does. A follow-up event arrives as a new event start.
+    public void ClearEvent()
+    {
+        EventActive = false;
+        EventId = 0;
+        EventNpcId = 0;
+        EventNpcIndex = 0;
+    }
+    // The numbers an event was started with (0x034's eight) or later handed (0x05C's eight, 0x05D's nine
+    // and four strings). The event VM reads them as the script's first local work values.
+    public int[] EventParams = System.Array.Empty<int>();
+    public string[] EventStrings = System.Array.Empty<string>();
+    // Counters the game layer watches: EventSerial moves on every event start (0x032/0x033/0x034),
+    // EventReplySerial on every 0x052 mode 1 (the server's acknowledgement of an update, sent after any
+    // 0x05C/0x05D numbers), so the same event id twice in a row still reads as new.
+    public int EventSerial, EventReplySerial;
+    // 0x02F: who last started a chocobo dig (the server sends it to everyone nearby), bumped per dig.
+    public uint DigEntity;
+    public int DigSerial;
+    // 0x030: who last started a synthesis (sent to everyone nearby), the crystal's effect number (0x10 water
+    // to 0x17 dark, 0 none); bumped per synth. The result arrives later in 0x06F (SynthResult).
+    public uint SynthEntity;
+    public short SynthEffect;
+    public int SynthSerial;
+    public ushort EventZone;   // EventNum: the zone whose event file holds the script
+    // The answer to registering with an entrance NPC (0x0BF): the result code and the entrance's index.
+    public ushort RegistrationResult;
+    public uint RegistrationIndex;
     public uint EventNpcId;
     public ushort EventNpcIndex;
     public ushort EventId;
@@ -169,6 +237,14 @@ public sealed class WorldState
     // bitmap: quest N -> byte[N/8] bit (N%8). Sent per area on zone-in. Lets the bot READ real quest state
     // (accepted/completed) instead of guessing — e.g. confirm the subjob quest before attempting it.
     public readonly Dictionary<ushort, byte[]> QuestLog = new();
+
+    // Mission state from the other half of 0x056. CurrentMission is the mission a storyline is on, keyed by
+    // the server's MissionLog area (0 San d'Oria, 1 Bastok, 2 Windurst, 3 Zilart, 6 CoP, 9 ACP, 10 AMK,
+    // 11 ASA, 12 SoA, 13 RoV); 65535 means none in progress. MissionComplete holds the completed bitmaps by
+    // port (0xD0 the three nations, 0xD8 ToAU and WoTG, 0x30 and 0x38 Campaign).
+    public readonly Dictionary<int, int> CurrentMission = new();
+    public readonly Dictionary<ushort, byte[]> MissionComplete = new();
+    public bool MissionLogKnown;
 
     // /check (con) result, filled by the 0x029 reply to a 0x0DD check (Consider).
     public uint ConTargetId;     // mob we're awaiting a con for
@@ -192,6 +268,9 @@ public sealed class WorldState
     // an error message id.
     public volatile int DboxResult = -1;
 
+    // New parcels waiting to be pulled into the incoming box, from a Check reply; -1 when none pending.
+    public volatile int DboxNewCount = -1;
+
     // The delivery box itself, from the long form of 0x04B. Eight slots per box; box 0 is incoming and
     // box 1 outgoing, which is why both are kept. Name is the sender for incoming and the recipient for
     // outgoing, the server writing whichever applies into the same sixteen bytes.
@@ -199,6 +278,40 @@ public sealed class WorldState
     // them, so the field table is generated from the server's own headers rather than transcribed; see
     // data/currencies.json. Only non-zero entries are kept, which is what makes the screen readable.
     public readonly Dictionary<string, long> Currencies = new();
+
+    // The last /jump seen (0x11E): the jumper's ActIndex, and a counter that moves on each one.
+    public ushort LastJumpIndex;
+    public volatile int JumpSeq;
+
+    // Party and alliance members' positions in this zone from 0x0A0 (asked for with 0x0D2 when the map
+    // opens): id -> (x, height, z, when).
+    public readonly Dictionary<uint, (float X, float Y, float Z, long Ms)> PartyMapPositions = new();
+
+    // Adoulin colonization from 0x071 mode 3: the six coalition ranks (Pioneers, Peacekeepers, Couriers,
+    // Scouts, Inventors, Mummers), eight zones (Yahse to Ra'Kaznar) as (rate, bivouacs, max), and bayld.
+    public readonly byte[] CoalitionRanks = new byte[6];
+    public readonly (byte Rate, byte Bivouacs, byte MaxBivouacs)[] Colonization = new (byte, byte, byte)[8];
+    public int Bayld;
+    public bool ColonizationKnown;
+
+    // The guild recipe book, from 0x031. RecipeList is a page of product item ids; RecipeProduct and
+    // RecipeMaterials are the one recipe last asked about. RecipeSeq moves on every reply so a page can
+    // tell "nothing came back" from "came back empty".
+    public readonly List<ushort> RecipeList = new();
+    public ushort RecipeProduct, RecipeMore;
+    public readonly List<(ushort Item, ushort Count)> RecipeMaterials = new();
+    public volatile int RecipeSeq;
+
+    // The blacklist by name, from 0x041 and 0x042. BlacklistResult is the last edit's mode (0 added, 1
+    // removed, 2 refused).
+    public readonly List<string> Blacklist = new();
+    public bool BlacklistKnown;
+    public volatile int BlacklistResult = -1;
+
+    // Which Records of Eminence are complete, from 0x112 ROE_LOG (four 128-byte pages, 4096 records).
+    public readonly byte[] RoeCompleteBits = new byte[512];
+    public bool RoeCompleteKnown;
+    public bool RoeComplete(int id) => id is >= 0 and < 4096 && (RoeCompleteBits[id >> 3] & (1 << (id & 7))) != 0;
 
     // Active Records of Eminence: objective id -> progress count. 0x111 sends all 64 slots at once, so the
     // whole set is replaced each time rather than merged.
@@ -244,6 +357,8 @@ public sealed class WorldState
     // True once the server has finished streaming an inventory listing (0x01D ITEM_SAME "finish"). Before
     // that the bag contents are partial, which is not the same as empty.
     public volatile bool InventoryReady;
+    /// Counts items landing in an empty inventory slot after the initial listing (auto-sort watches it).
+    public int ItemArrivals;
 
     // Player-to-player trade. The whole exchange is four inbound packets and three outbound ones, and none
     // of them were handled, so a trade request from another player was invisible.
@@ -273,10 +388,10 @@ public sealed class WorldState
     public readonly string[] LinkshellMessage = { "", "" };
     public readonly string[] LinkshellName = { "", "" };
 
-    // 0x0E0 GROUP_COMLINK: which linkshell slot is equipped and from which inventory slot. LinkshellNum 0
-    // means nothing is equipped, so the pair is the server's answer to "am I wearing a pearl".
-    public byte EquippedLinkshellNum;
-    public byte EquippedLinkshellSlot, EquippedLinkshellBag;
+    // 0x0E0 GROUP_COMLINK, one per linkshell slot: the bag and inventory slot of what is worn as linkshell
+    // 1 and 2. Item slot 0 means nothing (slot 0 is gil, never a linkshell).
+    public readonly (byte Bag, byte Slot)[] LinkshellWorn = new (byte, byte)[2];
+    public bool LinkshellWornIn(int ls) => ls is 1 or 2 && LinkshellWorn[ls - 1].Slot != 0;
 
     public int ResOffer = -1;
     public uint ResOfferFrom;          // who cast it, when the server names them
@@ -315,6 +430,76 @@ public sealed class WorldState
     public readonly int[] SkillGains = new int[64];
     // Inventory: (container,slot) -> itemId (from 0x01F item list). Lets us find an item to equip.
     public readonly Dictionary<(byte container, byte slot), ushort> Inventory = new();
+    // (container,slot) -> the linkshell id carried by a linkshell, pearlsack or linkpearl (0x020 Attr u32@17),
+    // which the search server filters members by.
+    public readonly Dictionary<(byte container, byte slot), uint> InventoryLinkshellId = new();
+    // (container,slot) -> the bazaar price set on it, from 0x020's Price field; absent or 0 when unpriced.
+    public readonly Dictionary<(byte container, byte slot), uint> InventoryBazaarPrice = new();
+    // (container,slot) -> the item's 24-byte extra data (0x020 Attr), kept verbatim. Furnishings and
+    // flowerpots are the only users so far; FurnitureAt and PotAt below name the bytes they care about.
+    public readonly Dictionary<(byte container, byte slot), byte[]> ItemExtra = new();
+
+    /// Where a furnishing sits in the Mog House, decoded from its extra data. Installed false means it is
+    /// sitting in the bag. Col/Row are the floor grid, Level the stack height, Rotation 1 or 3 on a wall.
+    public readonly record struct FurniturePlacement(bool Installed, bool SecondFloor, byte Col, byte Level,
+                                                     byte Row, byte Rotation, byte Order);
+
+    /// Decode one furnishing's placement; null when the slot has no extra data yet.
+    public FurniturePlacement? FurnitureAt(byte container, byte slot)
+        => ItemExtra.TryGetValue((container, slot), out var e) && e.Length >= 11
+           ? new FurniturePlacement((e[1] & 0x40) != 0, (e[1] & 0x01) != 0, e[6], e[7], e[8], e[9], e[10])
+           : null;
+
+    /// What is growing in a flowerpot. Stage 0 is an empty pot, 10 a mature plant ready to harvest and
+    /// 11 a wilted one. Plant is the seed family (1 fruit .. 8 wildgrass); the crystal fields are the
+    /// element fed at each sprouting, 0 for none.
+    public readonly record struct PotContents(byte Stage, byte Plant, byte CrystalCommon, byte CrystalExtra,
+                                              bool Dried, bool Examined, byte Strength);
+
+    /// Decode one flowerpot; null when the slot has no extra data yet.
+    public PotContents? PotAt(byte container, byte slot)
+        => ItemExtra.TryGetValue((container, slot), out var e) && e.Length >= 6
+           ? new PotContents(e[0], e[4], e[2], e[3], (e[5] & 1) != 0, (e[1] & 0x80) != 0, (byte)(e[5] >> 1))
+           : null;
+
+    // The server message (the login notice), assembled from the 0x04D chunks. Total is what the server
+    // says the whole message is, so a caller can tell a partial fetch from a complete one.
+    public string ServerMessage = "";
+    public int ServerMessageTotal;
+
+    // The most recent emote seen (0x05A): who, at whom, which, and the mode. The renderer plays the motion
+    // from this; the sentence goes through ZoneMessages like any other numbered line.
+    public (uint caster, uint target, ushort emote, byte mode) LastEmote;
+    public ushort LastEmoteParam;
+    public int EmoteSerial;   // bumped per 0x05A, so the same emote twice plays twice
+
+    // The id our party is known by (0x0E1, after a 0x078 request). 0 until asked.
+    public uint GroupId;
+    // The world pass the server minted for us (0x059), with how many are left and for how long.
+    public string WorldPass = "";
+    public int WorldPassesLeft, WorldPassDaysLeft;
+    // Every zone id this character has entered, from the 0x008 bitmap.
+    public readonly HashSet<ushort> ZonesVisited = new();
+
+    // /check on another player (0x0C9). The server answers in two packets, the general page and the gear,
+    // so these are cleared together whenever the inspected id changes.
+    public uint InspectId;
+    public byte InspectMainJob, InspectSubJob, InspectMainLevel, InspectSubLevel, InspectMasterLevel;
+    public string InspectLinkshell = "";
+    /// Equipment slot (0 main .. 15 back) -> the item id worn there.
+    public readonly Dictionary<byte, ushort> InspectGear = new();
+
+    // (container,slot) of a mannequin -> the eight model ids it is wearing, in the 0x03B piece order
+    // (main, sub, range, head, body, hands, legs, feet). Which Storage slot each came from is in the
+    // mannequin's own extra data at byte 10 + piece, so the dressing menu reads ItemExtra for that.
+    public readonly Dictionary<(byte container, byte slot), ushort[]> MannequinLook = new();
+
+    // Last 0x0FA MYROOM_OPERATION reply: -1 none since reset, else the server's Result byte (0 Ok,
+    // 1 PlantAdd, 2 PlantCheck, 3 PlantCrop, 4 PlantStop, 5 Layout, 6 Bankin, 7 End).
+    public volatile int MyroomResult = -1;
+    public ushort MyroomResultItem;
+    public byte MyroomResultSlot;
+    public byte MyroomResultContainer;
     // Parallel (container,slot) -> stack quantity, so we can drop a whole stack to free a slot.
     public readonly Dictionary<(byte container, byte slot), ushort> InventoryQty = new();
     // Equipped item source per equipment slot (0=main,1=sub,2=range,3=ammo,4=head,5=body,6=hands,7=legs,
@@ -330,6 +515,21 @@ public sealed class WorldState
     public ushort EquippedItemId(int equipSlot)
         => equipSlot is >= 0 and < 16 && EquippedFrom[equipSlot].slot != 0
            && Inventory.TryGetValue(EquippedFrom[equipSlot], out var id) ? id : (ushort)0;
+
+    /// Where an item is carried: the first bag slot holding it, in one container when one is given (0 the main
+    /// bag). Slot 0 is gil's pseudo-entry and never matches. Null when it is not carried or the item list has not
+    /// arrived. The one lookup for every caller that has an item id and needs its bag and slot.
+    public (byte container, byte slot)? FindItem(ushort itemId, byte? container = null)
+    {
+        if (itemId == 0) return null;
+        try
+        {
+            foreach (var kv in Inventory)
+                if (kv.Value == itemId && kv.Key.slot != 0 && (container is null || kv.Key.container == container)) return kv.Key;
+        }
+        catch (InvalidOperationException) { }   // the network thread changed the table mid-walk
+        return null;
+    }
 
     // Last Auction House bid result (0x04C). 0 = none/pending since reset; else the server Result byte:
     // 0x01 = bought, 0xC5 = no listing at/below bid, 0xE5 = inventory full OR rare item already owned.
@@ -374,6 +574,11 @@ public sealed class WorldState
     public readonly List<(ushort Item, byte Count, byte Max, int Price)> GuildSells = new();
     public readonly List<(ushort Item, byte Count, byte Max, int Price)> GuildBuys = new();
     public byte GuildOpenState = 0xFF;   // 0 open, 1 closed, 2 holiday; 0xFF = not told
+    // The guild's last trade confirmation (0x082 buy, 0x084 sell): what moved and which way. The guild
+    // answers nothing when it refuses, so this arriving is the proof the trade happened.
+    public ushort GuildTradeItem;
+    public byte GuildTradeCount;
+    public bool GuildTradeBought;
 
     // 0x00B LOGOUT state: 1 logout, 2 zone change, 3 mog house, 4 cancelled, 5 POL exit, 6 job exit.
     // The connection handles the zone-change case itself because it has to re-handshake synchronously;
@@ -420,6 +625,13 @@ public sealed class WorldState
         if (Entities.TryGetValue(entityId, out var e)) Rotation = HeadingTo(X, Z, e.X, e.Z);
     }
 
+    /// Where the SERVER last put us (zone-in 0x00A, or a 0x065 warp), and a counter that moves each time.
+    /// The client publishes its body position into X/Y/Z every frame, so X/Y/Z can't carry an arrival: the
+    /// next frame overwrites it with the body's stale spot before the body is moved. These fields are
+    /// written only by the parser, so the client can teleport the body to them race-free.
+    public float ArriveX, ArriveY, ArriveZ;
+    public volatile int ArriveSeq;
+
     public ushort TargidOf(uint id) =>
         id == MyId ? MyIndex :
         Entities.TryGetValue(id, out var e) && e.Index != 0 ? e.Index :
@@ -447,7 +659,54 @@ public sealed class WorldState
     // Merit pool from 0x063 type 0x02 MISCDATA::Merits, and the per-merit upgrade counts from 0x08C.
     public ushort LimitPoints;
     public byte MeritPoints, MaxMeritPoints;
+    /// Alter Ego Points (0x08E, sent at login and after an upgrade): unspent points, and per category index
+    /// (8 HP, 9 MP, 10 STR to 16 CHR, 17 combat skills, 18 magic skills) the upgrade level and next cost.
+    public bool AlterEgoKnown;
+    public ushort AlterEgoPoints;
+    public readonly byte[] AlterEgoUpgrades = new byte[32];
+    public readonly ushort[] AlterEgoCosts = new ushort[32];
     public bool MeritModeEnabled;
+    public bool CanUseMeritMode;
+    /// The last scheduler (0x038) each entity was told to run, and the entities one hid ("kesu" until "deru").
+    public readonly System.Collections.Concurrent.ConcurrentDictionary<uint, string> EntityScheduler = new();
+    public readonly System.Collections.Concurrent.ConcurrentDictionary<uint, byte> HiddenEntities = new();
+    /// Every scheduler run (0x038 and 0x039) in arrival order, for the renderer to play: the same name twice in a
+    /// row is two runs, which EntityScheduler (last name only) cannot tell apart. Map is set for a map (zone)
+    /// scheduler, 0x039, whose chunk is in the zone's DAT rather than the entity's.
+    public readonly System.Collections.Concurrent.ConcurrentQueue<(uint Caster, string Name, bool Map)> SchedulerRuns = new();
+    /// Every 0x03A magic scheduler run: an action's effect by file number and type (0 spell, 2 ability, 6 weapon
+    /// skill, 9 monster skill), played on the target.
+    public readonly System.Collections.Concurrent.ConcurrentQueue<(uint Caster, uint Target, ushort File, byte Type)> MagicRuns = new();
+    /// From our own 0x037: movement speed (40 normal, yalms a second = speed / 8), whether the server is
+    /// holding us still, and the mount id while riding.
+    public int MySpeed;
+    public bool Frozen;
+    public byte MountId;
+    /// Our unity (0x061): leader 1..11 (0 none), the unity's rank, and our accolades.
+    public byte UnityLeader, UnityRank;
+    public int UnityAccolades;
+    /// Unity standings (0x063 type 7), [0] last week and [1] this week, one total per leader (index = leader - 1).
+    public uint[][] UnityMembers = { new uint[11], new uint[11] }, UnityPoints = { new uint[11], new uint[11] };
+    public int UnityRankingSeq;
+    /// PUP's automaton as the server last described it (0x044), or null before it has.
+    public AutomatonInfo? Automaton;
+    /// BLU's set spells (0x044): twenty slots, each a spell id minus 512, 0 for an empty slot.
+    public byte[] BluSetSpells = System.Array.Empty<byte>();
+    public sealed class AutomatonInfo
+    {
+        public byte Head, Frame;
+        public byte[] Attachments = new byte[12];
+        public string Name = "";
+        public ushort Hp, MaxHp, Mp, MaxMp;
+        /// Owned parts: heads and frames by bit (id & 0x0F), attachments by bit (id) over 32 bytes.
+        public uint UnlockedHeads, UnlockedFrames;
+        public byte[] UnlockedAttachments = new byte[32];
+        public bool OwnsAttachment(int id) => id is > 0 and < 256 && (UnlockedAttachments[id >> 3] & (1 << (id & 7))) != 0;
+        /// Melee, melee cap, ranged, ranged cap, magic, magic cap.
+        public ushort[] Skills = new ushort[6];
+        /// STR, bonus, DEX, bonus, VIT, bonus, AGI, bonus, INT, bonus, MND, bonus, CHR, bonus.
+        public ushort[] Stats = new ushort[14];
+    }   // 0x063 merits bit 13: the switch is allowed (level 75 + Limit Breaker)
     // merit id (MERIT_TYPE) -> (points needed for the next upgrade, upgrades bought so far).
     public readonly Dictionary<ushort, (byte next, byte count)> Merits = new();
 
@@ -486,9 +745,54 @@ public sealed class WorldState
     /// 0 Firesday .. 7 Darksday, the eight day Vana'diel week.
     public int VanaDay => GameTimeKnown ? (int)(VanaSeconds / 86400 % 8) : 0;
 
+    public static readonly string[] VanaDayNames =
+        { "Firesday", "Earthsday", "Watersday", "Windsday", "Iceday", "Lightningday", "Lightsday", "Darksday" };
+
+    /// Days since Vana'diel year 0. The clock counts from 886/01/01, and a Vana'diel year is 360 days.
+    public long VanaDaysTotal => VanaSeconds / 86400 + 886L * 360;
+
+    /// Moon phase as the server computes it (common/vana_time.h moon::get_phase / get_direction): an 84-day
+    /// cycle, percent full, and 1 waning / 2 waxing / 0 at new or full.
+    public int MoonPercent
+    {
+        get
+        {
+            long m = (VanaDaysTotal + 26) % 84;
+            return m >= 42 ? (int)(100.0 * (m - 42) / 42 + 0.5) : (int)(100.0 * (1 - m / 42.0) + 0.5);
+        }
+    }
+    public int MoonDirection { get { long m = (VanaDaysTotal + 26) % 84; return m is 0 or 42 ? 0 : m < 42 ? 1 : 2; } }
+
     // Which mounts the character owns, from 0x0AE MOUNT_DATA: an 8-byte bitmask over MOUNTTYPE (38 mounts).
     public readonly byte[] MountBits = new byte[8];
     public bool MountDataKnown;
+
+    // The player's settings flags (SAVE_CONF), from 0x0B4 CONFIG, which the server sends at login and after
+    // each change. The bit positions are PlayerConfig's.
+    public uint ConfigFlags;
+    public bool ConfigKnown;
+    public byte PartyLanguages;   // from the same 0x0B4: bit 0 Japanese, 1 English, 2 German, 3 French, 4 other
+
+    // The floor (sub-map) of a multi-level zone the server has us on, from the zone-in's SubMapNumber.
+    public ushort SubMap;
+
+    // The Mog House model the client draws in place of the zone, from the zone-in (0x00A
+    // MyroomMapNumber), or 0 outside a Mog House.
+    public ushort MogHouseModel;
+
+    // Home point crystals this character can warp to, from 0x063 MISCDATA type 6: a 128-bit mask by the
+    // index the server's homepoint table uses. Asked for with 0x114 when the map opens.
+    public readonly byte[] HomePointBits = new byte[16];
+    public bool HomePointsKnown;
+    public bool HasHomePoint(int n) => n >= 0 && n < 128 && (HomePointBits[n >> 3] & (1 << (n & 7))) != 0;
+
+    // Survival guides, from the same reply: the bit is (group - 1) * 32 + (guide index - 1).
+    public readonly byte[] SurvivalBits = new byte[16];
+    public bool HasSurvivalGuide(int n) => n >= 0 && n < 128 && (SurvivalBits[n >> 3] & (1 << (n & 7))) != 0;
+
+    // Adoulin waypoints, the third mask in the same reply.
+    public readonly byte[] WaypointBits = new byte[16];
+    public bool HasWaypoint(int n) => n >= 0 && n < 128 && (WaypointBits[n >> 3] & (1 << (n & 7))) != 0;
 
     /// Whether mount id n (0 = chocobo) is unlocked on this character.
     public bool HasMount(int n) => n >= 0 && n < 64 && (MountBits[n >> 3] & (1 << (n & 7))) != 0;
@@ -506,6 +810,12 @@ public sealed class WorldState
     public byte ConquestSandoriaPct, ConquestBastokPct, ConquestWindurstPct;
     public uint ConquestPoints;
     public uint ImperialStanding;
+    // Besieged, from the same 0x05E (besiegeddata_t@0xA0): who holds the Astral Candescence (0 Al Zahbi, 1..3
+    // Mamook, Halvung, Arrapago), the Empire's orders, and per stronghold (Mamook, Halvung, Arrapago) its
+    // beastmen's orders, forces, level, mirrors, prisoners and whether a mirror was destroyed.
+    public bool BesiegedKnown;
+    public byte AstralCandescence, AlZahbiOrders;
+    public readonly (byte Orders, byte Forces, byte Level, byte Mirrors, byte Prisoners, bool MirrorDestroyed)[] Strongholds = new (byte, byte, byte, byte, byte, bool)[3];
     public bool ConquestKnown;
 
     // Fishing mini-game parameters from 0x115 FISH: the rod's stamina pool against the catch, how fast the
@@ -551,23 +861,48 @@ public sealed class Entity
     public uint Id;
     public ushort Index;
     public string Name = "";
+    /// The zone element a door, lift or ship NPC drives ("_6u1"): the 0x00E name field, which for these
+    /// carries the element id while the zone's name list holds the display name ("Door:Arrivals Exit").
+    public string Element = "";
+    /// A lift's seconds between floors, from the same field (0 until a lift reports one).
+    public byte TransportTravel;
+    /// A transport's 0x00E name field read as numbers: the first u32 (a port ship's number) and the second (the
+    /// start of its current phase or leg, whole seconds since the Vana'diel epoch). Meaningful for look types 3, 4.
+    public uint TransportId, TransportStart;
     public float X, Y, Z;       // X/Z horizontal, Y vertical
     public byte Rotation;
     public byte Hpp;
+    public byte Animation;      // the server's animation/status byte (0x1F of 0x00D/0x00E): 47 sitting, ...
     public long LastSeenMs;     // for aging out stale entities
+    public long FirstSeenMs;    // when this entity first appeared (entity resync waits a moment after it)
 
     // Type/allegiance, learned from a 0x00E carrying UPDATE_HP (persists across pos-only updates).
     public byte Allegiance;     // 0x00E @0x29: 0=MOB, 1=PLAYER, 2-4=town NPC nation, 5-6=beastmen
     public byte NamePrefix;     // @0x27: bit 0x08 set => owned by a PC (pet/trust/fellow)
     public bool TypeKnown;      // true once an UPDATE_HP packet set the type fields
+    // True when the server described this entity with 0x00D (GP_SERV_CHAR_PC), which it uses for players
+    // only. Allegiance stays 0 for them because it is carried by 0x00E, so this is the test for "another
+    // player" that /check, trade and party invites need.
+    public bool IsPc;
+    public bool Combatant;      // 0x20 bit 0 (MonsterFlag): a monster, pet or trust; NPCs never set it
+    // The 0x00D / 0x00E flag words (GordianXI docs/reference/entity-flags.md, after XiPackets). LandSandBoat writes
+    // the entity's status as the whole low byte of Flags1, so status 6 (cutscene only: most of the "blank" helper
+    // NPCs) lands on HideFlag + SleepFlag.
+    public bool ServerHidden;   // Flags1 HideFlag (bit 1), SleepFlag (2) or InvisFlag (29); 0x00E Flags2 bit 31 (auto-target only)
+    public bool NameHidden;     // 0x00E Flags3 bit 29: no overhead name and no HP bar (LandSandBoat name visibility 0x20)
     // Who this entity is fighting, from BtTargetID at 0x2C of the entity-update packet. Retail uses it for
     // the target-of-target readout. NOTE: LandSandBoat never assigns this field (entity_update.cpp declares
     // it and char_update.cpp sets it to 0 with a TODO saying claim status is not tracked for players), so it
     // reads 0 against this server. Parsed anyway so the readout works the moment a server does fill it.
     public uint BtTargetId;
 
-    /// An attackable wild monster: allegiance MOB, not a PC-owned pet/trust.
-    public bool IsMob => TypeKnown && Allegiance == 0 && (NamePrefix & 0x08) == 0;
+    /// An attackable wild monster: a living combatant of allegiance MOB, not a PC-owned pet/trust. NPCs share
+    /// allegiance 0 with mobs, so Combatant is what keeps a field manual out.
+    public bool IsMob => TypeKnown && Combatant && Allegiance == 0 && (NamePrefix & 0x08) == 0;
+    /// A town or quest NPC, door or home point: a zone entity (id 0x01xxxxxx) that is neither a player nor a
+    /// combatant. Allegiance was the old test, but the server only sends it with an HP update, so every
+    /// Windurst Woods NPC read 0 and Enter never talked to any of them.
+    public bool IsNpc => (Id >> 24) == 0x01 && !IsPc && !Combatant;
 
     /// Visual "look" (model), from UPDATE_LOOK @0x30. For a graphical client to pick the 3D model.
     public EntityLook Look;
@@ -585,8 +920,9 @@ public struct EntityLook
     public bool Known;
 }
 
-/// One line of chat for a client chat window. Kind (FFXI channel): 1=Shout, 3=Tell, 4/15=Party,
-/// 5=Linkshell, 6=Say(area), 26=Emote, 0=Say, others=system/misc. Sender empty for system lines.
+/// One line of the chat log. Kind is retail's log mode (ChatModes: say 9, own say 1, tell 12, party 13,
+/// battle 20-63, NPC 150, system 200, 0 when unknown), the number both addon frameworks use. Sender is
+/// empty for system and battle lines.
 public readonly record struct ChatLine(byte Kind, string Sender, string Message, long Ms);
 
 /// Which message table a number indexes. The server has three and they are NOT interchangeable: the same
@@ -596,9 +932,23 @@ public enum MessageTable : byte
     Zone = 0,    // the zone's own dialog bank, 6420 + zone id
     System = 1,  // the global table 0x009 and 0x053 number into (MsgStd)
     Battle = 2,  // the combat table 0x029 and 0x02D number into (MsgBasic)
+    Emote = 3,   // the emote sentences 0x05A numbers into ("waves to the Goblin."), two per emote
 }
 
 /// One message-by-number from the server. Speaker is the entity id (0 for a pure system line), Params are
 /// the numeric slots the wider variants carry, Table says which of the three banks the number indexes.
+/// Combat lines also name a Target, and Category is the action packet's cmd_no (4 magic, 3 weaponskill,
+/// ...), which says what kind of thing the slot-0 id names.
 public readonly record struct ZoneMessage(uint Speaker, ushort ActIndex, ushort MessageId, byte Type,
-                                          int[] Params, MessageTable Table = MessageTable.Zone);
+                                          int[] Params, MessageTable Table = MessageTable.Zone,
+                                          uint Target = 0, int Category = 0, string?[]? Strings = null,
+                                          bool NoName = false);
+
+/// The player's settings flags, one bit each, at the same positions in the 0x0DC request and the 0x0B4
+/// reply (the server's SAVE_CONF).
+public static class PlayerConfig
+{
+    public const uint SeekParty = 1u << 0, Away = 1u << 1, Anonymous = 1u << 2, AutoTargetOff = 1u << 14,
+                      AutoGroup = 1u << 15, Mentor = 1u << 25, NewAdventurerOff = 1u << 26,
+                      HideHeadgear = 1u << 27, Recruit = 1u << 29;
+}

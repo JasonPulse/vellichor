@@ -10,7 +10,11 @@ namespace Vellichor.Dat;
 ///   SMZBHeader:  collisionMeshOffset@0x08 (u32), gridWidth@0x0C (u8), gridHeight@0x0D (u8)
 ///   SMZBHeader2 @collisionMeshOffset: mesh_count@0x00, mesh_data@0x04, grid_offset@0x10
 ///   MeshBlock @off: vtxOff@0, nrmOff@4, triOff@8, triCount@0x0C(u16); verts=3×f32,
-///                   tris=triCount×(4×u16) v1,v2,v3,n (indices &amp; 0x3FFF); next=triOff+triCount*8
+///                   tris=triCount×(4×u16) v1,v2,v3,n; next=triOff+triCount*8. The index words carry flags in
+///                   their top bits (GordianXI ZoneCollisionDecoder, MIT, after xi-tools docs/zone/collision.md):
+///                   v1 and n mask 0x7FFF, v2 and v3 0x3FFF; wall = w2 &amp; 0x4000; terrain type =
+///                   ((w0>>15)&amp;1)+((w1>>14)&amp;2)+((w2>>13)&amp;4)+((w3>>12)&amp;8); camera-transparent = the
+///                   block's u16 at 0x0E non-zero together with the wall bit.
 ///   Grid: (gridWidth*10)×(gridHeight*10) u32 cell pointers; each cell = u32s until 0,
 ///         entry[0]=info, then (placementOffset, geometryOffset) pairs.
 ///   Placement (o2w): 4 rows of {3×f32, 2×u16}; basis cols = rows 0..2 xyz, origin = row 3 xyz.
@@ -35,6 +39,7 @@ public static class MzbCollisionDecoder
         // Parse mesh blocks sequentially; remember each block's local verts + indices by offset.
         var meshVerts = new Dictionary<int, float[]>();
         var meshIdx = new Dictionary<int, int[]>();
+        var meshMat = new Dictionary<int, byte[]>();
         int off = meshData;
         for (int i = 0; i < meshCount && off > 0 && off + 16 <= p.Length; i++)
         {
@@ -42,6 +47,7 @@ public static class MzbCollisionDecoder
             int nrmOff = (int)Bin.U32(p, off + 4);
             int triOff = (int)Bin.U32(p, off + 8);
             int triCount = Bin.U16(p, off + 0x0C);
+            bool meshFlagged = off + 0x10 <= p.Length && Bin.U16(p, off + 0x0E) != 0;
             if (vtxOff < 0 || nrmOff < vtxOff || triOff < nrmOff || triOff + triCount * 8 > p.Length) break;
 
             int vcount = (nrmOff - vtxOff) / 12;
@@ -52,15 +58,22 @@ public static class MzbCollisionDecoder
                 verts[v * 3 + 1] = Bin.F32(p, vtxOff + v * 12 + 4);
                 verts[v * 3 + 2] = Bin.F32(p, vtxOff + v * 12 + 8);
             }
-            var idx = new int[triCount * 3];
+            var idx = new List<int>(triCount * 3);
+            var mat = new List<byte>(triCount);
             for (int t = 0; t < triCount; t++)
             {
-                idx[t * 3] = Bin.U16(p, triOff + (t * 4 + 0) * 2) & 0x3FFF;
-                idx[t * 3 + 1] = Bin.U16(p, triOff + (t * 4 + 1) * 2) & 0x3FFF;
-                idx[t * 3 + 2] = Bin.U16(p, triOff + (t * 4 + 2) * 2) & 0x3FFF;
+                int w0 = Bin.U16(p, triOff + (t * 4 + 0) * 2), w1 = Bin.U16(p, triOff + (t * 4 + 1) * 2);
+                int w2 = Bin.U16(p, triOff + (t * 4 + 2) * 2), w3 = Bin.U16(p, triOff + (t * 4 + 3) * 2);
+                int i0 = w0 & 0x7FFF, i1 = w1 & 0x3FFF, i2 = w2 & 0x3FFF;
+                if (i0 >= vcount || i1 >= vcount || i2 >= vcount) continue;
+                bool wall = (w2 & 0x4000) != 0;
+                int terrain = ((w0 >> 15) & 1) + ((w1 >> 14) & 2) + ((w2 >> 13) & 4) + ((w3 >> 12) & 8);
+                idx.Add(i0); idx.Add(i1); idx.Add(i2);
+                mat.Add((byte)(terrain | (wall ? MeshData.WallBit : 0) | (wall && meshFlagged ? MeshData.CameraTransparentBit : 0)));
             }
             meshVerts[off] = verts;
-            meshIdx[off] = idx;
+            meshIdx[off] = idx.ToArray();
+            meshMat[off] = mat.ToArray();
             off = triOff + triCount * 8;
         }
 
@@ -93,6 +106,7 @@ public static class MzbCollisionDecoder
         // Build one merged, world-space, Y-flipped mesh from the unique pairs.
         var positions = new List<float>();
         var indices = new List<int>();
+        var materials = new List<byte>();
         foreach (var (placementOff, geoOff) in pairs)
         {
             if (!meshVerts.TryGetValue(geoOff, out var verts) || placementOff + 60 > p.Length) continue;
@@ -126,6 +140,7 @@ public static class MzbCollisionDecoder
                       + c2x * (c0y * c1z - c0z * c1y);
             bool reverse = det < 0;
             var mi = meshIdx[geoOff];
+            materials.AddRange(meshMat[geoOff]);
             for (int t = 0; t + 2 < mi.Length; t += 3)
             {
                 indices.Add(baseIdx + mi[t]);
@@ -140,22 +155,7 @@ public static class MzbCollisionDecoder
         // curvature reads — collision blocks carry no usable per-vertex normals for this.
         var pos = positions.ToArray();
         var idxA = indices.ToArray();
-        var nrm = new float[pos.Length];
-        for (int t = 0; t + 2 < idxA.Length; t += 3)
-        {
-            int a = idxA[t], b = idxA[t + 1], c = idxA[t + 2];
-            float ax = pos[a * 3], ay = pos[a * 3 + 1], az = pos[a * 3 + 2];
-            float ux = pos[b * 3] - ax, uy = pos[b * 3 + 1] - ay, uz = pos[b * 3 + 2] - az;
-            float vx = pos[c * 3] - ax, vy = pos[c * 3 + 1] - ay, vz = pos[c * 3 + 2] - az;
-            float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-            foreach (int i in stackalloc[] { a, b, c }) { nrm[i * 3] += nx; nrm[i * 3 + 1] += ny; nrm[i * 3 + 2] += nz; }
-        }
-        for (int v = 0; v < pos.Length / 3; v++)
-        {
-            float nx = nrm[v * 3], ny = nrm[v * 3 + 1], nz = nrm[v * 3 + 2];
-            float len = (float)System.Math.Sqrt(nx * nx + ny * ny + nz * nz);
-            if (len > 1e-6f) { nrm[v * 3] = nx / len; nrm[v * 3 + 1] = ny / len; nrm[v * 3 + 2] = nz / len; }
-        }
-        return new MeshData { Positions = pos, Normals = nrm, Indices = idxA };
+        var nrm = MeshNormals.Smooth(pos, idxA);
+        return new MeshData { Positions = pos, Normals = nrm, Indices = idxA, TriangleMaterial = materials.ToArray() };
     }
 }

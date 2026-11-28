@@ -30,6 +30,8 @@ public sealed partial class SkyDriver : Node
 
     /// Last values applied, so a harness can assert on them without reading the scene.
     public float SunPitchDeg { get; private set; }
+    /// The sun's height above the horizon in degrees; negative at night (the night light is a fill, not a sun).
+    public float SunElevationDeg { get; private set; }
     public float SunEnergy { get; private set; }
     public Color SunColor { get; private set; }
     public float FogDensity { get; private set; }
@@ -39,14 +41,18 @@ public sealed partial class SkyDriver : Node
     /// Follow the camera so precipitation stays around the viewer instead of sitting at the world origin.
     public void SetPrecipAnchor(Node3D anchor) => _precipAnchor = anchor;
 
+    /// A room (the Mog House): lit as at midday whatever the hour, with no weather, so it is not dark at
+    /// night the way the town outside is.
+    public bool Indoors { get; set; }
+
     public void Update(WorldState? ws)
     {
         if (ws is null) return;
         // Fractional hour so the sun sweeps smoothly rather than stepping once a Vana'diel hour.
-        float hour = ws.VanaHour + ws.VanaMinute / 60f;
+        float hour = Indoors ? 12f : ws.VanaHour + ws.VanaMinute / 60f;
         Hour = ws.VanaHour;
         ApplyTime(hour);
-        ApplyWeather(ws.Weather);
+        ApplyWeather(Indoors ? (int)W.None : ws.Weather);
         if (_precip is not null && _precipAnchor is not null)
             _precip.GlobalPosition = _precipAnchor.GlobalPosition + new Vector3(0, 14, 0);
     }
@@ -59,6 +65,50 @@ public sealed partial class SkyDriver : Node
     /// zone without one falls back rather than keeping the previous zone's sky.
     public void SetZoneLighting(System.Collections.Generic.List<Vellichor.Dat.ZoneLightKey>? keys)
         => _zoneKeys = keys is { Count: > 0 } ? keys : null;
+
+    // The zone's surface materials, tinted by the hour (see ApplyTime). Handed over by each zone load.
+    private System.Collections.Generic.List<StandardMaterial3D> _zoneMaterials = new();
+    public void SetZoneMaterials(System.Collections.Generic.IEnumerable<StandardMaterial3D> mats) => _zoneMaterials = new(mats);
+
+    // The zone's point lights, scaled by their own day curve each hour (lamps go out in daylight).
+    private System.Collections.Generic.List<OmniLight3D> _zoneLights = new();
+    public void SetZoneLights(System.Collections.Generic.IEnumerable<OmniLight3D> lights) { _zoneLights = new(lights); ApplyLights(_lastHour); }
+    private float _lastHour = 12f;
+
+    private void ApplyLights(float hour)
+    {
+        foreach (var l in _zoneLights)
+        {
+            if (!GodotObject.IsInstanceValid(l)) continue;
+            float full = l.HasMeta(ZoneLoader.LightEnergyMeta) ? (float)l.GetMeta(ZoneLoader.LightEnergyMeta) : 1f;
+            float k = LightFactor(l.HasMeta(ZoneLoader.LightCurveMeta) ? l.GetMeta(ZoneLoader.LightCurveMeta).AsFloat32Array() : null, hour);
+            l.LightEnergy = full * k;
+            l.Visible = k > 0.01f;
+        }
+    }
+
+    /// A light's strength for the hour: its curve (time of day 0..1, value) over the curve's peak. No curve is
+    /// always on.
+    public static float LightFactor(float[]? curve, float hour)
+    {
+        if (curve is null || curve.Length < 2) return 1f;
+        float t = Mathf.PosMod(hour, 24f) / 24f, peak = 0f;
+        for (int i = 1; i < curve.Length; i += 2) peak = Mathf.Max(peak, curve[i]);
+        if (peak <= 0f) return 0f;
+        float t0 = curve[0], v0 = curve[1];
+        if (t <= t0) return v0 / peak;
+        for (int i = 2; i + 1 < curve.Length; i += 2)
+        {
+            float t1 = curve[i], v1 = curve[i + 1];
+            if (t <= t1) return (t1 > t0 ? Mathf.Lerp(v0, v1, (t - t0) / (t1 - t0)) : v1) / peak;
+            t0 = t1; v0 = v1;
+        }
+        return v0 / peak;
+    }
+
+    /// The tint the zone's surfaces carry this hour: the table's ambient over its brightest hour's. White at
+    /// midday; East Sarutabaruta's midnight is about (0.55, 0.56, 0.74), a blue night that still reads.
+    public Color ZoneTint { get; private set; } = Colors.White;
 
     /// True when the sky colours are coming from the zone's own table rather than the fallback curve.
     public bool UsingZoneLighting => _zoneKeys is not null;
@@ -77,6 +127,7 @@ public sealed partial class SkyDriver : Node
         SunColor = day ? white.Lerp(warm, horizonness) : night;
         SunEnergy = day ? Mathf.Lerp(0.25f, 0.95f, Mathf.Sin(t * Mathf.Pi)) : 0.12f;
         SunPitchDeg = day ? pitch : -20f;                  // at night the fill light does the work
+        SunElevationDeg = day ? -pitch : -90f;
 
         // The zone's own table wins on COLOUR. Brightness stays on the curve above: FFXI textures are
         // pre-lit, so what actually reads is the post-process exposure at the bottom of this method, and
@@ -120,14 +171,35 @@ public sealed partial class SkyDriver : Node
         ZoneFogFar = zk?.FogFar ?? 0f;
         _env.AmbientLightEnergy = day ? Mathf.Lerp(0.35f, 0.8f, Mathf.Sin(t * Mathf.Pi)) : 0.22f;
 
-        // FFXI textures are pre-lit and the world renders unshaded, so moving the sun alone changes almost
-        // nothing on the terrain. Time of day has to come from post-process: darken and desaturate toward
-        // night, which is how the retail client reads after dusk.
+        // FFXI's surfaces are pre-lit, so the sun alone changes little on them. With the zone's table, the
+        // hour's ambient against the table's brightest ambient tints the zone's materials: the game's own
+        // night (East Sarutabaruta 98,100,136 against 177,179,184 at noon) is a blue night that still reads.
+        // The frame itself is left alone, because the table's sky is already dark at night: darkening the
+        // whole frame to 0.46 and desaturating to 0.62 on top of it drew a black sky (Jason, 2026-10-10).
+        // Without a table, the old post-process curve stays.
         float lit = day ? Mathf.Clamp(Mathf.Sin(t * Mathf.Pi) * 1.25f, 0f, 1f) : 0f;
-        Exposure = Mathf.Lerp(0.46f, 1.0f, lit);
+        if (zk is { } k6 && _zoneKeys is not null)
+        {
+            var brightest = _zoneKeys[0].Ambient;
+            foreach (var key in _zoneKeys)
+                if (key.Ambient.R + key.Ambient.G + key.Ambient.B > brightest.R + brightest.G + brightest.B) brightest = key.Ambient;
+            float Ch(byte v, byte max) => max > 0 ? Mathf.Clamp(v / (float)max, 0f, 1f) : 1f;
+            ZoneTint = new Color(Ch(k6.Ambient.R, brightest.R), Ch(k6.Ambient.G, brightest.G), Ch(k6.Ambient.B, brightest.B));
+            Exposure = 1f;
+            _env.AdjustmentSaturation = SaturationScale;
+        }
+        else
+        {
+            ZoneTint = Colors.White;
+            Exposure = Mathf.Lerp(0.46f, 1.0f, lit);
+            _env.AdjustmentSaturation = Mathf.Lerp(0.62f, 1.0f, lit) * SaturationScale;
+        }
+        foreach (var m in _zoneMaterials) if (GodotObject.IsInstanceValid(m)) m.AlbedoColor = ZoneTint;
+        _lastHour = hour;
+        Vellichor.Dat.EffectSim.DayFraction = hour / 24f;
+        ApplyLights(hour);
         _env.AdjustmentEnabled = true;
-        _env.AdjustmentBrightness = Exposure;
-        _env.AdjustmentSaturation = Mathf.Lerp(0.62f, 1.0f, lit);
+        _env.AdjustmentBrightness = Exposure * BrightnessScale;
     }
 
     /// The sky gradient currently applied, for the harness. Godot's sky material is not readable back in a
@@ -142,6 +214,11 @@ public sealed partial class SkyDriver : Node
 
     /// Post-process brightness applied for the current hour. 1.0 at midday, ~0.46 at night.
     public float Exposure { get; private set; } = 1f;
+
+    /// The player's gamma and the modern colour grading's saturation (MainGraphics), applied on top of the
+    /// time-of-day values this driver sets every frame; writing them straight to the environment was
+    /// overwritten on the next frame.
+    public float BrightnessScale = 1f, SaturationScale = 1f;
 
     /// Whether precipitation is currently emitting, and how many particles. For the sky harness.
     public bool Precipitating => _precip is { Emitting: true };
@@ -177,16 +254,37 @@ public sealed partial class SkyDriver : Node
         // hazes the far field, and the table says how far: 396 yalms in Ronfaure, which is where the density
         // comes from instead of another hand-picked number. Any real weather still overrides it, because a
         // squall's fog is the squall's and not the hour's.
-        if (fog.density <= 0f && ZoneFog is { } zf && ZoneFogFar > 1f)
-            fog = (1f / ZoneFogFar, zf);
-        FogDensity = fog.density;
-        _env.FogEnabled = fog.density > 0f;
-        _env.FogDensity = fog.density;
-        _env.FogLightColor = fog.tint;
+        // The zone's far value is a distance, as in D3D's linear fog: clear until well out, full at that distance.
+        // Exponential fog at a density of 1/far put 22% haze at 100 yalms, a fog across the whole middle distance
+        // in a clear field (Jason: "I don't think there is supposed to be fog in this zone"). So clear weather uses
+        // Godot's depth fog, from 60% of the far value to all of it; weather keeps its exponential haze.
+        bool zoneDepthFog = fog.density <= 0f && ZoneFog is not null && ZoneFogFar > 1f;
+        if (zoneDepthFog)
+        {
+            _env.FogMode = Godot.Environment.FogModeEnum.Depth;
+            _env.FogDepthBegin = ZoneFogFar * 0.6f;
+            _env.FogDepthEnd = ZoneFogFar;
+            _env.FogDepthCurve = 1f;
+            _env.FogDensity = 1f;
+            _env.FogLightColor = ZoneFog!.Value;
+            _env.FogEnabled = true;
+            FogDensity = 1f / ZoneFogFar;   // reported for the harness: still says how far the zone's fog sits
+        }
+        else
+        {
+            _env.FogMode = Godot.Environment.FogModeEnum.Exponential;
+            FogDensity = fog.density;
+            _env.FogEnabled = fog.density > 0f;
+            _env.FogDensity = fog.density;
+            _env.FogLightColor = fog.tint;
+        }
 
-        if (weather == _appliedWeather) return;
-        _appliedWeather = weather;
-        SetPrecip(w);
+        // Retail's "Weather effects" off (graphics.weather_effects 0) drops the rain, snow and sand; the
+        // weather's haze stays, as it does in retail.
+        int falling = Vellichor.Controls.ClientSettings.GetInt("graphics.weather_effects", 1) != 0 ? weather : 0;
+        if (falling == _appliedWeather) return;
+        _appliedWeather = falling;
+        SetPrecip((W)falling);
     }
 
     /// Rebuild the precipitation emitter for a weather change. One emitter, retuned, rather than a node per

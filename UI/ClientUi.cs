@@ -67,6 +67,14 @@ public partial class ClientUi : CanvasLayer
         _server = AddField(_loginBox, "Server", _host);
         _account = AddField(_loginBox, "Account", System.Environment.GetEnvironmentVariable("VELLICHOR_ACCOUNT") ?? "");
         _password = AddField(_loginBox, "Password", System.Environment.GetEnvironmentVariable("VELLICHOR_PASSWORD") ?? "", secret: true);
+        // Addons are a client setting, chosen here before login so they are in place when the world loads.
+        var addons = new CheckBox
+        {
+            Text = "Load addons and plugins",
+            ButtonPressed = Vellichor.Controls.ClientSettings.GetBool(Vellichor.Controls.ClientSettings.KeyAddons, false),
+        };
+        addons.Toggled += on => Vellichor.Controls.ClientSettings.SetBool(Vellichor.Controls.ClientSettings.KeyAddons, on);
+        _loginBox.AddChild(addons);
         _connectBtn = new Button { Text = "Connect" };
         _connectBtn.Pressed += OnConnect;
         _loginBox.AddChild(_connectBtn);

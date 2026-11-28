@@ -21,7 +21,8 @@ env VELLICHOR_AUTOLOGIN=1 VELLICHOR_ACCOUNT="$ACCT" VELLICHOR_PASSWORD="$PASS" \
 PID=$!
 
 # Budget: the session itself, plus the ~40s logout, plus slack for startup and zone load.
-BUDGET=$(( SECS + 90 ))
+# Login and zone load alone have taken over 90s on a busy evening, so the slack is generous.
+BUDGET=$(( SECS + 180 ))
 WAITED=0
 while kill -0 "$PID" 2>/dev/null && [ "$WAITED" -lt "$BUDGET" ]; do
     sleep 2

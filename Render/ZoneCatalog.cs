@@ -28,6 +28,18 @@ public static class ZoneCatalog
         zoneId < 0 ? -1 : zoneId <= 255 ? 100 + zoneId : 83891 + (zoneId - 256);
 
     /// Friendly zone name, or null if unknown.
+    /// The model file for a Mog House map number (0x00A MyroomMapNumber). 0x0100 to 0x0124 run the zone rule
+    /// past 255: 0x0123 (Windurst, own nation) is file 391 and 0x0124 (Adoulin) is 392, ROM9/0/2.DAT. The
+    /// later numbers sit in a second block at 83191 + number: the second floors 0x0267-0x026A are files
+    /// 83806-83809, and 729 (the server's Feretory number) is 83920, the Feretory zone's own file, which is
+    /// what pins the base. 745 (the server's Ronfaure-front Mog House) is 83936. Anything else gives -1.
+    public static int MogHouseFileId(int mapNumber) => mapNumber switch
+    {
+        >= 0x100 and <= 0x124 => 100 + mapNumber,
+        >= 0x267 and <= 0x2E9 => 83191 + mapNumber,
+        _ => -1,
+    };
+
     public static string? NameFor(int zoneId) => Names.TryGetValue(zoneId, out var n) ? n : null;
 
     private static readonly Dictionary<int, string> Names = Parse();

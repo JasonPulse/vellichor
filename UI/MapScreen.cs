@@ -19,6 +19,11 @@ public sealed partial class MapScreen : CanvasLayer
     private readonly Label _hint;
 
     private Aabb _bounds;
+    // The game's own painted map for this zone, when we have it. Drawn under the markers, in place of
+    // the overhead render of the walkable area.
+    private Texture2D? _art;
+    private Rect2 _artWorld;          // the art's world rectangle (server x, z), when its placement is known
+    private float _artDim = 0.18f;   // how much of the walkable render still shows through, as a check
     private float _zoom = 1f;
     private Vector2 _pan;                 // world XZ offset from the zone centre
     private Vector3? _flag;               // placed waypoint, in world space
@@ -59,7 +64,8 @@ public sealed partial class MapScreen : CanvasLayer
         _image.SetAnchorsPreset(Control.LayoutPreset.Center);
         AddChild(_image);
 
-        _markers = new Control { MouseFilter = Control.MouseFilterEnum.Ignore };
+        // Clipped: a zoomed map image is far bigger than the panel and must not spill over the HUD.
+        _markers = new Control { MouseFilter = Control.MouseFilterEnum.Ignore, ClipContents = true };
         _markers.Draw += DrawMarkers;
         AddChild(_markers);
 
@@ -73,25 +79,59 @@ public sealed partial class MapScreen : CanvasLayer
         _hint.AddThemeFontSizeOverride("font_size", 13);
         _hint.SetAnchorsPreset(Control.LayoutPreset.CenterBottom);
         _hint.OffsetLeft = -400; _hint.OffsetRight = 400; _hint.OffsetTop = -34;
-        _hint.Text = "wheel zoom   arrows pan   click set flag   right-click clear flag   M / Esc close";
+        _hint.Text = "wheel zoom   arrows pan   PgUp/PgDn change map   click set flag   right-click clear flag   M / Esc close";
         AddChild(_hint);
     }
 
     public void Bind(System.Func<WorldState?> state, System.Func<Node3D?> player) { _state = state; _player = player; }
 
-    /// Called on zone load so the overhead camera frames the new zone.
-    public void SetZone(Aabb bounds, string name)
+    /// Called on zone load so the overhead camera frames the new zone. `art` is the zone's painted map
+    /// from the DATs, or null when we have no image for it (then the overhead render is all there is).
+    public void SetZone(Aabb bounds, string name, Texture2D? art = null, Rect2? artWorld = null)
     {
+        _artWorld = artWorld ?? new Rect2();
         _bounds = bounds;
         _title.Text = name;
         _zoom = 1f;
         _pan = Vector2.Zero;
         _flag = null;
+        _zoneName = name;
+        ShowArt(art, artWorld);
+    }
+
+    // The zone's other maps (floors of a dungeon, sections of a long map): Main hands over how many there are
+    // and how to fetch each, and PageUp / PageDown step through them, as retail's Change Map does.
+    public int MapCount;
+    public int MapIndex { get; private set; }
+    public System.Func<int, (Texture2D? Art, Rect2? World)>? MapAt;
+    private string _zoneName = "";
+
+    /// Show one of the zone's maps by index (the floor the server reports, or a Change Map step).
+    public void ShowMap(int index)
+    {
+        if (MapAt is null || MapCount <= 0) return;
+        MapIndex = ((index % MapCount) + MapCount) % MapCount;
+        var (art, world) = MapAt(MapIndex);
+        ShowArt(art, world);
+        GD.Print($"[map] showing map {MapIndex + 1} of {MapCount}");
+    }
+
+    private void ShowArt(Texture2D? art, Rect2? artWorld)
+    {
+        _artWorld = artWorld ?? new Rect2();
+        _art = art;
+        _title.Text = MapCount > 1 ? $"{_zoneName}   map {MapIndex + 1}/{MapCount}" : _zoneName;
+        // With a painted map up, the overhead render of the walkable area stays on underneath as a
+        // faint check on the fit: the roads should line up. It is the whole picture without one.
+        _image.Modulate = new Color(1, 1, 1, art is null ? 1f : _artDim);
     }
 
     public Vector3? Flag => _flag;
 
-    public void Toggle() { Visible = !Visible; if (Visible) Recenter(); }
+    /// Runs each time the map opens (the client asks the server for home points then).
+    public System.Action? Opened;
+
+    public void Toggle() { Visible = !Visible; if (Visible) { Recenter(); Opened?.Invoke(); } }
 
     /// Put the view over the player, which is what a player expects when the map opens.
     private void Recenter()
@@ -112,13 +152,18 @@ public sealed partial class MapScreen : CanvasLayer
 
         var c = _bounds.GetCenter();
         _cam.Position = new Vector3(c.X + _pan.X, _bounds.Position.Y + _bounds.Size.Y + 200f, c.Z + _pan.Y);
-        _cam.Rotation = new Vector3(-Mathf.Pi / 2f, 0, 0);
+        // North up, east right, as every painted map in the DATs is drawn. Godot's X is the world's x
+        // negated, so a plain top-down camera put east on the left and north at the bottom: the whole
+        // map was turned half way round. The half turn about Y here undoes it, and every projection
+        // below (WorldToScreen, ScreenToWorld, WorldToMap) negates both axes to match.
+        _cam.Rotation = new Vector3(-Mathf.Pi / 2f, Mathf.Pi, 0);
         _cam.Size = Span * 2f;
 
-        if (Input.IsKeyPressed(Key.Left)) _pan.X -= (float)delta * Span;
-        if (Input.IsKeyPressed(Key.Right)) _pan.X += (float)delta * Span;
-        if (Input.IsKeyPressed(Key.Up)) _pan.Y -= (float)delta * Span;
-        if (Input.IsKeyPressed(Key.Down)) _pan.Y += (float)delta * Span;
+        // Screen left is Godot +X and screen up is Godot +Z (see the camera above).
+        if (Input.IsKeyPressed(Key.Left)) _pan.X += (float)delta * Span;
+        if (Input.IsKeyPressed(Key.Right)) _pan.X -= (float)delta * Span;
+        if (Input.IsKeyPressed(Key.Up)) _pan.Y += (float)delta * Span;
+        if (Input.IsKeyPressed(Key.Down)) _pan.Y -= (float)delta * Span;
 
         _markers.QueueRedraw();
     }
@@ -141,12 +186,52 @@ public sealed partial class MapScreen : CanvasLayer
                 }
             }
             else if (mb.ButtonIndex == MouseButton.Right) { _flag = null; GD.Print("[map] flag cleared"); GetViewport().SetInputAsHandled(); }
+            else if (mb.ButtonIndex == MouseButton.Middle)
+            {
+                // Middle click drops a pin that survives a logout, or lifts the one already there.
+                var local = mb.Position - _image.Position;
+                if (local.X >= 0 && local.Y >= 0 && local.X < _image.Size.X && local.Y < _image.Size.Y)
+                {
+                    // ScreenToWorld answers in Godot space; pins are kept in the server's, x negated.
+                    var g = ScreenToWorld(local);
+                    PinAt(new Vector3(-g.X, 0, g.Z));
+                    GetViewport().SetInputAsHandled();
+                }
+            }
         }
         else if (e is InputEventKey k && k.Pressed && !k.Echo && k.Keycode is Key.Escape or Key.M)
         {
             Visible = false;
             GetViewport().SetInputAsHandled();
         }
+        else if (e is InputEventKey pk && pk.Pressed && !pk.Echo && pk.Keycode is Key.Pageup or Key.Pagedown && MapCount > 1)
+        {
+            ShowMap(MapIndex + (pk.Keycode == Key.Pagedown ? 1 : -1));
+            GetViewport().SetInputAsHandled();
+        }
+    }
+
+    /// Drop or lift a saved pin at a world position (the server's x and z, not Godot's), in the zone
+    /// the map is showing. Middle-click used to hand this a Godot position while /mappin handed it the
+    /// server's, so the two kinds of pin landed mirrored across the zone from each other.
+    public void PinAt(Vector3 world)
+    {
+        int zone = _state()?.ZoneId ?? 0;
+        if (zone == 0) return;
+        bool added = Vellichor.Controls.MapPins.Toggle(zone, new Vector2(world.X, world.Z));
+        GD.Print($"[map] pin {(added ? "dropped" : "lifted")} at ({world.X:0.0}, {world.Z:0.0}) in zone {zone}");
+    }
+
+    /// A pin where the player stands, which is what /mappin with no argument means.
+    public void PinHere()
+    {
+        if (_player() is { } p) PinAt(new Vector3(-p.Position.X, 0, p.Position.Z));
+    }
+
+    public void ClearPins()
+    {
+        int zone = _state()?.ZoneId ?? 0;
+        if (zone != 0) { Vellichor.Controls.MapPins.Clear(zone); GD.Print($"[map] pins cleared in zone {zone}"); }
     }
 
     /// Map a point on the drawn map back to world XZ, for placing a flag.
@@ -155,15 +240,56 @@ public sealed partial class MapScreen : CanvasLayer
         var c = _bounds.GetCenter();
         float u = local.X / _image.Size.X * 2f - 1f;          // -1..1
         float v = local.Y / _image.Size.Y * 2f - 1f;
-        return new Vector3(c.X + _pan.X + u * Span, _bounds.Position.Y, c.Z + _pan.Y + v * Span);
+        return new Vector3(c.X + _pan.X - u * Span, _bounds.Position.Y, c.Z + _pan.Y - v * Span);
+    }
+
+    /// Draw the zone's painted map where it belongs, panned and zoomed with everything else.
+    ///
+    /// The placement comes from MapArt: the image's square of map units from its own 0x31 chunk,
+    /// times the zone's scale from data/map-scales.json. Plotting the server's zone-line arrival
+    /// points with that transform puts each one on the exit arrow painted on the map. Without
+    /// placement data the image is stretched over the zone's bounds instead, which is only rough.
+    private void DrawArt()
+    {
+        if (_art is null) return;
+        Rect2 rect;
+        if (_artWorld.Size.X > 0)
+        {
+            // Placed: the image's top-left is the world's (min x, max z) corner, since north is up.
+            // Positions here are the server's, so x is negated into Godot space for the projection.
+            var tl = WorldToMap(new Vector2(-_artWorld.Position.X, _artWorld.Position.Y + _artWorld.Size.Y));
+            var br = WorldToMap(new Vector2(-(_artWorld.Position.X + _artWorld.Size.X), _artWorld.Position.Y));
+            rect = new Rect2(tl, br - tl);
+        }
+        else
+        {
+            // No placement data: stretch over the zone's bounds, square, as a rough stand-in.
+            var c = _bounds.GetCenter();
+            float half = Mathf.Max(_bounds.Size.X, _bounds.Size.Z) * 0.5f;
+            var a = WorldToMap(new Vector2(c.X - half, c.Z - half));
+            var b = WorldToMap(new Vector2(c.X + half, c.Z + half));
+            rect = new Rect2(a, b - a).Abs();
+        }
+        if (Mathf.Abs(rect.Size.X) < 1f || Mathf.Abs(rect.Size.Y) < 1f) return;
+        _markers.DrawTextureRect(_art, rect, false);
+    }
+
+    /// World XZ to a point on the drawn map, without the on-screen clamp WorldToScreen applies. Both
+    /// use the same camera framing; this one is for geometry that legitimately runs off the edge.
+    private Vector2 WorldToMap(Vector2 worldXz)
+    {
+        var c = _bounds.GetCenter();
+        float u = -(worldXz.X - c.X - _pan.X) / Span;
+        float v = -(worldXz.Y - c.Z - _pan.Y) / Span;
+        return new Vector2((u + 1f) * 0.5f * _image.Size.X, (v + 1f) * 0.5f * _image.Size.Y);
     }
 
     /// World XZ to a point on the drawn map. Null when it falls outside the visible square.
     private Vector2? WorldToScreen(Vector3 w)
     {
         var c = _bounds.GetCenter();
-        float u = (w.X - c.X - _pan.X) / Span;
-        float v = (w.Z - c.Z - _pan.Y) / Span;
+        float u = -(w.X - c.X - _pan.X) / Span;
+        float v = -(w.Z - c.Z - _pan.Y) / Span;
         // Tolerance, not an exact bound: a point on the very edge divides to 1.0000001 at high zoom, which
         // would drop a marker (or a flag) that is legitimately on screen.
         const float edge = 1f + 1e-4f;
@@ -198,6 +324,7 @@ public sealed partial class MapScreen : CanvasLayer
 
     private void DrawMarkers()
     {
+        DrawArt();
         var ws = _state();
         // Nearby entities first, so the player and the flag draw over them.
         if (ws is not null)
@@ -209,12 +336,56 @@ public sealed partial class MapScreen : CanvasLayer
                 var e = kv.Value;
                 var w = new Vector3(-e.X, 0, e.Z);
                 if (WorldToScreen(w) is not { } pt) continue;
-                Color col = e.Allegiance == 1 ? new Color(0.55f, 0.8f, 1f)
-                          : e.IsMob ? new Color(1f, 0.5f, 0.45f)
-                          : new Color(0.7f, 0.9f, 0.6f);
+                Color col = Vellichor.Render.EntityRenderer.ColorFor(e);
                 _markers.DrawCircle(pt, 3.5f, col);
             }
         }
+
+        // Teleport points in this zone that the character has unlocked, as on the retail map: home point
+        // crystals are blue diamonds, survival guides green ones.
+        if (ws is not null && ws.HomePointsKnown)
+        {
+            void Diamonds(System.Collections.Generic.Dictionary<int, Vellichor.UI.Menus.GameData.HomePoint> points,
+                          System.Func<int, bool> have, Color col)
+            {
+                foreach (var (id, p) in points)
+                {
+                    if (p.Zone != ws.ZoneId || !have(id)) continue;
+                    if (WorldToScreen(new Vector3(-p.X, 0, p.Z)) is not { } pt) continue;
+                    _markers.DrawPolygon(new[] { pt + new Vector2(0, -8), pt + new Vector2(6, 0), pt + new Vector2(0, 8), pt + new Vector2(-6, 0) },
+                                         new[] { col, col, col, col });
+                }
+            }
+            Diamonds(Vellichor.UI.Menus.GameData.HomePoints, ws.HasHomePoint, new Color(0.45f, 0.75f, 1f));
+            Diamonds(Vellichor.UI.Menus.GameData.SurvivalGuides, ws.HasSurvivalGuide, new Color(0.5f, 1f, 0.5f));
+            Diamonds(Vellichor.UI.Menus.GameData.Waypoints, ws.HasWaypoint, new Color(0.8f, 0.6f, 1f));
+        }
+
+        // Party and alliance members from 0x0A0, ringed so they stand out from the other dots (ourselves are
+        // the arrow).
+        if (ws is not null)
+        {
+            System.Collections.Generic.KeyValuePair<uint, (float X, float Y, float Z, long Ms)>[] party;
+            lock (ws.PartyMapPositions) party = System.Linq.Enumerable.ToArray(ws.PartyMapPositions);
+            var pc = new Color(0.4f, 0.8f, 1f);
+            foreach (var kv in party)
+            {
+                if (kv.Key == ws.MyId) continue;
+                if (WorldToScreen(new Vector3(-kv.Value.X, 0, kv.Value.Z)) is not { } ppt) continue;
+                _markers.DrawArc(ppt, 7f, 0, Mathf.Tau, 20, pc, 2f);
+                _markers.DrawCircle(ppt, 3f, pc);
+            }
+        }
+
+        // Saved pins: a small white cross per pin, so they read differently from the teleport diamonds.
+        if (ws is not null)
+            foreach (var pin in Vellichor.Controls.MapPins.For(ws.ZoneId))
+            {
+                if (WorldToScreen(new Vector3(-pin.X, 0, pin.Y)) is not { } pp2) continue;
+                var pc2 = new Color(1f, 1f, 1f);
+                _markers.DrawLine(pp2 + new Vector2(-5, 0), pp2 + new Vector2(5, 0), pc2, 2f);
+                _markers.DrawLine(pp2 + new Vector2(0, -5), pp2 + new Vector2(0, 5), pc2, 2f);
+            }
 
         if (_flag is { } f && WorldToScreen(f) is { } fp)
         {
@@ -227,7 +398,7 @@ public sealed partial class MapScreen : CanvasLayer
         {
             // A wedge pointing where the character faces, the same convention the radar uses.
             float yaw = p.Rotation.Y;
-            var dir = new Vector2(-Mathf.Sin(yaw), -Mathf.Cos(yaw));
+            var dir = new Vector2(Mathf.Sin(yaw), Mathf.Cos(yaw));   // north-up screen, see the camera
             var side = new Vector2(-dir.Y, dir.X);
             var me = new Color(1f, 1f, 0.35f);
             _markers.DrawPolygon(new[] { pp + dir * 11f, pp - dir * 6f + side * 7f, pp - dir * 6f - side * 7f },

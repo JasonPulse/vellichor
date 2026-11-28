@@ -14,6 +14,11 @@
     <Description>FFXI wire-protocol + world-state types (EntityLook, packets, session) shared from the XiHeadless stack.</Description>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- Detour pathfinding over the server's navmeshes (vendor/Navigation/NavMesh.cs). -->
+    <PackageReference Include="DotRecast.Detour" Version="2026.1.3" />
+  </ItemGroup>
+
   <!--
     Shared FFXI wire-protocol + world-state. VENDORED from the XiHeadless bot into vendor/ so this
     repo builds standalone (CI has no access to the external repo, and the DAT-viewer handoff needs

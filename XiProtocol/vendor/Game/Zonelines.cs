@@ -39,6 +39,10 @@ public static class Zonelines
 
     static readonly Dictionary<ushort, List<ZoneLine>> _byFrom = Build();
 
+    /// Every zone line leaving `zone`, for a client that has to notice the player walking into one.
+    public static IReadOnlyList<ZoneLine> From(ushort zone)
+        => _byFrom.TryGetValue(zone, out var list) ? list : System.Array.Empty<ZoneLine>();
+
     static Dictionary<ushort, List<ZoneLine>> Build()
     {
         var m = new Dictionary<ushort, List<ZoneLine>>();

@@ -21,11 +21,29 @@ which is not the same claim as the game working.
 So: no "verified" without a live session. No checked box without a live session. If a thing cannot be
 reached in game yet, it stays unchecked and says so.
 
+## Retail parity, with reasons
+
+Aim for parity with the retail client's capabilities, not a copy of its UI. Deviating is fine, and often
+better, but only on purpose: when we don't represent something the way retail does, record why on the
+TODO item (covered by our design, and how; or skipped, and why). What must never happen is a retail
+option going missing by accident. The checklist is the "Retail parity" section of `TODO.md`.
+
 ## Tracked work
 
 `TODO.md` is the source of truth. Work it top to bottom by value. Add discovered work to it before
 starting that work. Check an item off only when it is verified against the real artifact, in the same
 change. Finishing an item is the cue to take the next one, not to report.
+
+Updating `TODO.md` is part of finishing a task, not a follow-up. Before you move to the next item, end
+a turn, or report anything as done, the item you worked on must say where it stands:
+
+- Verified in game: flip it to `[x]` in the same change.
+- Built but not yet verified in game, or waiting on Jason's look: mark it `[~]` and add a dated note
+  saying what was built, the proof so far (log line, PNG path), and exactly what is left.
+- Blocked: add a dated `BLOCKED` note naming what is missing, and list it under `## Needs Jason`.
+
+When Jason says something works, flip that item to `[x]` right away and note "confirmed by Jason" with
+the date. Work that is finished but invisible in `TODO.md` counts as not done.
 
 ## Verification has two tiers, and the tier is not your choice
 
@@ -66,7 +84,7 @@ next open TODO item in the same turn.
 
 ## Other standing rules
 
-- Branch `feat/playable-client`; default branch is `master`. Commit only when asked.
+- Branch `feat/playable-client`; default branch is `master`. Agents may commit and push this branch freely.
 - No DATs in the repo. Keep repo metadata franchise-neutral.
 - Never gate core client behavior behind an env var; env vars are additive dev hooks only.
 - Never test position writes on Jason's main character. Throwaway test accounts only.

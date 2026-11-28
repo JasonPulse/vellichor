@@ -15,8 +15,18 @@ Applies to `src/lj_parse.c` on LuaJIT v2.1. Three extensions, all gated so stock
 3. Calling a function literal directly: `function() ... end()` without wrapping parentheses. With no call
    suffix the result is identical to the stock path.
 
-Rebuild with `make MACOSX_DEPLOYMENT_TARGET=11.0` and copy `src/libluajit.so` to
-`native/osx-arm64/libluajit.dylib`.
+macOS is universal (arm64 + x86_64), from the same patched tree: `make MACOSX_DEPLOYMENT_TARGET=11.0` for
+arm64, then after `make clean` an x86_64 build with
+`make HOST_CC="cc -arch arm64" STATIC_CC="cc -arch x86_64" DYNAMIC_CC="cc -arch x86_64 -fPIC"
+TARGET_LD="cc -arch x86_64" TARGET_SYS=Darwin MACOSX_DEPLOYMENT_TARGET=11.0`, and
+`lipo -create <arm64 libluajit.so> <x86_64 libluajit.so> -output native/osx/libluajit.dylib`.
+
+Windows (x64), cross-built on the Mac with Homebrew's `mingw-w64`, from the same patched v2.1 tree:
+`make HOST_CC=cc CROSS=x86_64-w64-mingw32- TARGET_SYS=Windows`, then copy `src/lua51.dll` to
+`native/win-x64/lua51.dll`. It needs only KERNEL32 and the Universal CRT, both part of Windows 10 and later.
+
+An exported build cannot load a library out of its .pck, so the release workflow copies the file beside the
+executable (Vellichor.exe, or Vellichor.app/Contents/MacOS), and `LuaState` looks there before `native/`.
 
 ### Verification
 

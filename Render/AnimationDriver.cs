@@ -16,7 +16,7 @@ namespace Vellichor.Render;
 /// </summary>
 public partial class AnimationDriver : Node
 {
-    public readonly record struct Key(float Time, Quaternion Rot, Vector3? Pos);
+    public readonly record struct Key(float Time, Quaternion Rot, Vector3? Pos, Vector3? Scale = null);
 
     /// Converts a decoded 0x2b animation into keyframe Tracks (the thin decoder→driver adapter). Lives
     /// here rather than in a viewer because the output type is <see cref="Track"/> — both the game client
@@ -33,7 +33,12 @@ public partial class AnimationDriver : Node
                 var kf = bt.Keys[k];
                 var q = new Quaternion(kf.Rot.X, kf.Rot.Y, kf.Rot.Z, kf.Rot.W);
                 var pos = new Vector3(kf.Trans.X, kf.Trans.Y, kf.Trans.Z);
-                keys[k] = new Key(kf.Frame / f, q.Normalized(), pos);
+                // Scale keys are kept as stored, zero included: retail hides a bow, a second blade or a fishing
+                // rod by scaling its joint to nothing (295 of 2,788 model DATs; GordianXI
+                // SkeletonAnimationDecoder). Only a non-finite component becomes 1.
+                static float Fin(float v) => float.IsFinite(v) ? v : 1f;
+                var scale = new Vector3(Fin(kf.Scale.X), Fin(kf.Scale.Y), Fin(kf.Scale.Z));
+                keys[k] = new Key(kf.Frame / f, q.Normalized(), pos, scale);
             }
             tracks.Add(new Track { Bone = bt.Bone, Keys = keys });
         }
@@ -53,6 +58,14 @@ public partial class AnimationDriver : Node
     private Track[] _overlay = System.Array.Empty<Track>();  // overlay layer (FFXI upper-body "...1" clip)
     private float _overlayDuration;  // seconds (overlay layer)
     private double _clock;           // seconds since anim start
+    /// Group every driver joins, so the frame probe (FrameProbe) can find them all.
+    public const string Group = "anim_driver";
+    /// The clip pair now playing ("run0+run1"), for diagnostics; callers set it with each Setup.
+    public string Label { get; set; } = "";
+    /// Seconds into the current clip.
+    public double Clock => _clock;
+    public override void _EnterTree() => AddToGroup(Group);
+
     public bool Loop { get; set; } = true;
     public float Speed { get; set; } = 1f;
     public bool Playing { get; set; } = true;
@@ -69,6 +82,12 @@ public partial class AnimationDriver : Node
         float f = fps > 0.01f ? fps : 30f;
         _duration = numFrames > 0 ? numFrames / f : 0f;
         if (resetClock || _clock > Master) _clock = 0;
+        // A clip that hid a joint by scale must not leave it hidden for the next clip, which may not key it.
+        for (int b = 0; b < skel.GetBoneCount(); b++) skel.SetBonePoseScale(b, Vector3.One);
+        // A new clip plays. A finished one-shot leaves Playing false, and nothing set it back: after the
+        // player's first swing every later clip (run, idle, the next swing) held a frozen pose. The frame
+        // capture showed the player's clock pinned at 0 with playing 0 from that swing to the end.
+        Playing = true;
     }
 
     /// Overlay a second clip on top of the base layer. FFXI splits each motion into a lower-body ("...0")
@@ -122,7 +141,7 @@ public partial class AnimationDriver : Node
         {
             var keys = tr.Keys;
             if (keys.Length == 0 || tr.Bone < 0 || tr.Bone >= _skel.GetBoneCount()) continue;
-            if (keys.Length == 1) { ApplyKey(tr.Bone, keys[0].Rot, keys[0].Pos); continue; }
+            if (keys.Length == 1) { ApplyKey(tr.Bone, keys[0].Rot, keys[0].Pos, keys[0].Scale); continue; }
 
             // find the segment [a,b] containing lt (keys sorted by Time); clamp at the ends
             int a = 0;
@@ -137,7 +156,8 @@ public partial class AnimationDriver : Node
             Vector3? pos = null;
             if (ka.Pos.HasValue && kb.Pos.HasValue) pos = ka.Pos.Value.Lerp(kb.Pos.Value, u);
             else if (ka.Pos.HasValue) pos = ka.Pos;
-            ApplyKey(tr.Bone, rot, pos);
+            Vector3? scale = ka.Scale.HasValue && kb.Scale.HasValue ? ka.Scale.Value.Lerp(kb.Scale.Value, u) : ka.Scale;
+            ApplyKey(tr.Bone, rot, pos, scale);
         }
     }
 
@@ -147,8 +167,9 @@ public partial class AnimationDriver : Node
     /// absolute local poses that replace the rest.
     public bool Additive { get; set; } = true;
 
-    private void ApplyKey(int bone, Quaternion rot, Vector3? pos)
+    private void ApplyKey(int bone, Quaternion rot, Vector3? pos, Vector3? scale = null)
     {
+        if (scale is { } s) _skel.SetBonePoseScale(bone, s);
         if (Additive)
         {
             var rest = _skel.GetBoneRest(bone);

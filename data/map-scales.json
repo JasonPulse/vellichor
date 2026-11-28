@@ -1,0 +1,3232 @@
+{
+ "0": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "1": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "2": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "1": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "2": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "3": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "4": {
+  "1": {
+   "scale": 5.0,
+   "source": "wiki map 82 (Bibiki Bay: Map 1), 6.6y off"
+  },
+  "2": {
+   "scale": 5.0,
+   "source": "wiki map 83 (Bibiki Bay: Map 2), 3.1y off"
+  }
+ },
+ "5": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "7": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 78 (Attohwa Chasm), 0.1y off"
+  }
+ },
+ "9": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "13": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "11": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "12": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "14": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "15": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "16": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 149 (Promyvion Holla), 1.2y off"
+  }
+ },
+ "18": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 148 (Promyvion Dem), 3.6y off"
+  }
+ },
+ "20": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 150 (Promyvion Mea), 1.8y off"
+  }
+ },
+ "22": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 151 (Promyvion Vahzl), 3.0y off"
+  }
+ },
+ "24": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 139 (Lufaise Meadows), 4.6y off"
+  }
+ },
+ "25": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 141 (Misareaux Coast), 5.1y off"
+  }
+ },
+ "26": {
+  "1": {
+   "scale": 1.25,
+   "source": "wiki map 53 (Tavnazian Safehold: Map 1), 0.3y off"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "wiki map 54 (Tavnazian Safehold: Map 2), 0.5y off"
+  },
+  "3": {
+   "scale": 1.25,
+   "source": "wiki map 53 (Tavnazian Safehold: Map 1), 0.3y off"
+  }
+ },
+ "27": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "28": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "29": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "30": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "32": {
+  "1": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "33": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 68 (Al'Taieu), 2.4y off"
+  }
+ },
+ "34": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "35": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "39": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "40": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "41": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "42": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "43": {
+  "1": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "44": {
+  "1": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "2": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "45": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "46": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "47": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "48": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "50": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "1": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "51": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "52": {
+  "1": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "2": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "53": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "54": {
+  "1": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "2": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "3": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "4": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "5": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "6": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "7": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "8": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "9": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "10": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "11": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "55": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "56": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "58": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "59": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "61": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "62": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "63": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "65": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "66": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "68": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "69": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "70": {
+  "1": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "3": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "4": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "5": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "6": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "7": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "71": {
+  "1": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "72": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "73": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "74": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "75": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "76": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "77": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "79": {
+  "1": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "2": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "3": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  },
+  "4": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "80": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "81": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "82": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "83": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "84": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "85": {
+  "1": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "86": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "13": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "18": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "87": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "88": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "89": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "90": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "91": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "92": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "93": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "13": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "18": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "94": {
+  "1": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "95": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "96": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "97": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "98": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "99": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "100": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 204 (West Ronfaure), 3.6y off"
+  }
+ },
+ "101": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 108 (East Ronfaure), 2.4y off"
+  }
+ },
+ "102": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 7 (La Theine Plateau), 2.4y off"
+  }
+ },
+ "103": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 63 (Valkurm Dunes), 5.9y off"
+  }
+ },
+ "104": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 129 (Jugner Forest), 1.5y off"
+  }
+ },
+ "105": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 3 (Batallia Downs), 3.7y off"
+  }
+ },
+ "106": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 143 (North Gustaberg), 7.6y off"
+  }
+ },
+ "107": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 162 (South Gustaberg), 6.2y off"
+  }
+ },
+ "108": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 6 (Konschtat Highlands), 8.5y off"
+  }
+ },
+ "109": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 147 (Pashhow Marshlands), 3.7y off"
+  }
+ },
+ "110": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 48 (Rolanberry Fields), 2.3y off"
+  }
+ },
+ "111": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 4 (Beaucedine Glacier), 2.9y off"
+  }
+ },
+ "112": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 207 (Xarcabard), 4.1y off"
+  }
+ },
+ "113": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "114": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 213 (Eastern Altepa Desert), 3.1y off"
+  }
+ },
+ "115": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 205 (West Sarutabaruta), 3.9y off"
+  }
+ },
+ "116": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 109 (East Sarutabaruta), 3.2y off"
+  }
+ },
+ "117": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 52 (Tahrongi Canyon), 2.5y off"
+  }
+ },
+ "118": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 87 (Buburimu Peninsula), 0.8y off"
+  }
+ },
+ "119": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 140 (Meriphataud Mountains), 1.6y off"
+  }
+ },
+ "120": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 50 (Sauromugue Champaign), 3.9y off"
+  }
+ },
+ "121": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "122": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "123": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 211 (Yuhtunga Jungle), 5.6y off"
+  }
+ },
+ "124": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 208 (Yhoator Jungle), 4.3y off"
+  }
+ },
+ "125": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 214 (Western Altepa Desert), 4.0y off"
+  }
+ },
+ "126": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 47 (Qufim Island), 2.7y off"
+  }
+ },
+ "127": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 81 (Behemoth's Dominion), 1.8y off"
+  }
+ },
+ "128": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "129": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "13": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "18": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "130": {
+  "0": {
+   "scale": 5.0,
+   "source": "wiki map 155 (Ru'Aun Gardens), 3.3y off"
+  }
+ },
+ "132": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "134": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "135": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "136": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "137": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "138": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "139": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "140": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "141": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 110 (Fort Ghelsba), 1.9y off"
+  }
+ },
+ "142": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 209 (Yughott Grotto: Map 1), 0.9y off"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "wiki map 209 (Yughott Grotto: Map 1), 0.9y off"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "wiki map 210 (Yughott Grotto: Map 2), 1.0y off"
+  }
+ },
+ "143": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "144": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "145": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "146": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "147": {
+  "1": {
+   "scale": 2.5,
+   "source": "wiki map 79 (Beadeaux: Map 1), 1.4y off"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "wiki map 79 (Beadeaux: Map 1), 1.4y off"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "148": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 152 (Qulun Dome), 0.9y off"
+  }
+ },
+ "149": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 107 (Davoi), 3.2y off"
+  }
+ },
+ "150": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 142 (Monastic Cavern), 2.7y off"
+  }
+ },
+ "151": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "152": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 69 (Altar Room), 2.0y off"
+  }
+ },
+ "153": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "154": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "155": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "18": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "156": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "157": {
+  "4": {
+   "scale": 1.25,
+   "source": "wiki map 17 (Middle Delkfutt's Tower: Map 3), 0.8y off"
+  },
+  "5": {
+   "scale": 1.25,
+   "source": "wiki map 17 (Middle Delkfutt's Tower: Map 3), 0.8y off"
+  },
+  "6": {
+   "scale": 1.25,
+   "source": "wiki map 17 (Middle Delkfutt's Tower: Map 3), 0.8y off"
+  },
+  "7": {
+   "scale": 1.25,
+   "source": "wiki map 18 (Middle Delkfutt's Tower: Map 4), 0.8y off"
+  },
+  "8": {
+   "scale": 1.25,
+   "source": "wiki map 18 (Middle Delkfutt's Tower: Map 4), 0.8y off"
+  },
+  "9": {
+   "scale": 1.25,
+   "source": "wiki map 18 (Middle Delkfutt's Tower: Map 4), 0.8y off"
+  }
+ },
+ "158": {
+  "1": {
+   "scale": 1.25,
+   "source": "wiki map 57 (Upper Delkfutt's Tower: Map 2), 0.6y off"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "wiki map 57 (Upper Delkfutt's Tower: Map 2), 0.6y off"
+  },
+  "3": {
+   "scale": 1.25,
+   "source": "wiki map 57 (Upper Delkfutt's Tower: Map 2), 0.6y off"
+  },
+  "4": {
+   "scale": 1.25,
+   "source": "wiki map 57 (Upper Delkfutt's Tower: Map 2), 0.6y off"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "159": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "160": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "161": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "162": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "163": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "164": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "165": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "166": {
+  "0": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "167": {
+  "15": {
+   "scale": 1.25,
+   "source": "wiki map 84 (Bostaunieux Oubliette: Map 1), 1.6y off"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "wiki map 85 (Bostaunieux Oubliette: Map 2), 0.8y off"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "wiki map 85 (Bostaunieux Oubliette: Map 2), 0.8y off"
+  }
+ },
+ "168": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "169": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "wiki map 254 (Toraimarai Canal: Map 2), 1.6y off"
+  }
+ },
+ "170": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "171": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "172": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "173": {
+  "0": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "174": {
+  "0": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "175": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "176": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "1": {
+   "scale": 1.25,
+   "source": "wiki map 156 (Sea Serpent Grotto: Map 1), 0.4y off"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "wiki map 157 (Sea Serpent Grotto: Map 2), 1.5y off"
+  },
+  "3": {
+   "scale": 1.25,
+   "source": "wiki map 158 (Sea Serpent Grotto: Map 3), 2.1y off"
+  },
+  "4": {
+   "scale": 1.25,
+   "source": "wiki map 159 (Sea Serpent Grotto: Map 4), 1.1y off"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "177": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "178": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 1.25,
+   "source": "spawn fit (map strokes)"
+  },
+  "4": {
+   "scale": 1.25,
+   "source": "spawn fit (map strokes)"
+  },
+  "5": {
+   "scale": 1.25,
+   "source": "spawn fit (map strokes)"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "179": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "180": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "181": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "182": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "184": {
+  "1": {
+   "scale": 1.25,
+   "source": "wiki map 9 (Lower Delkfutt's Tower: Map 2), 0.7y off"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "wiki map 9 (Lower Delkfutt's Tower: Map 2), 0.7y off"
+  },
+  "3": {
+   "scale": 1.25,
+   "source": "wiki map 9 (Lower Delkfutt's Tower: Map 2), 0.7y off"
+  },
+  "15": {
+   "scale": 1.25,
+   "source": "wiki map 9 (Lower Delkfutt's Tower: Map 2), 0.7y off"
+  }
+ },
+ "185": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "186": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "187": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "188": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 128"
+  }
+ },
+ "190": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "191": {
+  "0": {
+   "scale": 2.5,
+   "source": "wiki map 106 (Dangruf Wadi), 1.4y off"
+  },
+  "1": {
+   "scale": 2.5,
+   "source": "wiki map 106 (Dangruf Wadi), 1.4y off"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "wiki map 106 (Dangruf Wadi), 1.4y off"
+  }
+ },
+ "192": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "193": {
+  "1": {
+   "scale": 2.5,
+   "source": "wiki map 235 (Ordelle's Caves: Map 1), 0.2y off"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "wiki map 237 (Ordelle's Caves: Map 3), 2.2y off"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "wiki map 235 (Ordelle's Caves: Map 1), 0.2y off"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "wiki map 235 (Ordelle's Caves: Map 1), 0.2y off"
+  }
+ },
+ "194": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "195": {
+  "14": {
+   "scale": 2.5,
+   "source": "wiki map 199 (The Eldieme Necropolis: Map 2), 1.0y off"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "wiki map 199 (The Eldieme Necropolis: Map 2), 1.0y off"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "196": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "197": {
+  "14": {
+   "scale": 2.5,
+   "source": "wiki map 105 (Crawler's Nest: Map 3), 3.1y off"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "wiki map 103 (Crawler's Nest: Map 1), 2.1y off"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "wiki map 104 (Crawler's Nest: Map 2), 1.3y off"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "wiki map 105 (Crawler's Nest: Map 3), 3.1y off"
+  }
+ },
+ "198": {
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "200": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "202": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "203": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "204": {
+  "1": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "14": {
+   "scale": 1.25,
+   "source": "spawn fit (map strokes)"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  }
+ },
+ "205": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "spawn fit (map strokes)"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "18": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "206": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "208": {
+  "1": {
+   "scale": 1.25,
+   "source": "wiki map 216 (Quicksand Caves: Map 1), 0.9y off"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "wiki map 217 (Quicksand Caves: Map 2), 1.1y off"
+  },
+  "3": {
+   "scale": 1.25,
+   "source": "wiki map 218 (Quicksand Caves: Map 3), 0.8y off"
+  },
+  "4": {
+   "scale": 1.25,
+   "source": "wiki map 219 (Quicksand Caves: Map 4), 1.7y off"
+  },
+  "5": {
+   "scale": 1.25,
+   "source": "wiki map 220 (Quicksand Caves: Map 5), 2.0y off"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "212": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "213": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "215": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "216": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "217": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "218": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "220": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "221": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "223": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "224": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "225": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "226": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "230": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 51 (Southern San d'Oria), 0.6y off"
+  }
+ },
+ "231": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 22 (Northern San d'Oria), 1.3y off"
+  }
+ },
+ "232": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 25 (Port San d'Oria), 1.5y off"
+  }
+ },
+ "233": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 5 (Chateau d'Oraguille), 1.6y off"
+  }
+ },
+ "234": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 2 (Bastok Mines), 1.4y off"
+  }
+ },
+ "235": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 1 (Bastok Markets), 1.0y off"
+  }
+ },
+ "236": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 23 (Port Bastok), 0.9y off"
+  }
+ },
+ "237": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 13 (Metalworks), 1.2y off"
+  }
+ },
+ "238": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  },
+  "1": {
+   "scale": 1.25,
+   "source": "wiki map 65 (Windurst Waters: North), 0.7y off"
+  },
+  "2": {
+   "scale": 1.25,
+   "source": "wiki map 66 (Windurst Waters: South), 1.0y off"
+  }
+ },
+ "239": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 64 (Windurst Walls), 2.0y off"
+  }
+ },
+ "240": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 26 (Port Windurst), 1.5y off"
+  }
+ },
+ "241": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 67 (Windurst Woods), 0.8y off"
+  }
+ },
+ "242": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "243": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 49 (Ru'Lude Gardens), 0.8y off"
+  }
+ },
+ "244": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 62 (Upper Jeuno), 0.3y off"
+  }
+ },
+ "245": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 12 (Lower Jeuno), 1.0y off"
+  }
+ },
+ "246": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 24 (Port Jeuno), 1.4y off"
+  }
+ },
+ "247": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 215 (Rabao), 0.7y off"
+  }
+ },
+ "248": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 161 (Selbina), 1.3y off"
+  }
+ },
+ "249": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 14 (Mhaura), 0.5y off"
+  }
+ },
+ "250": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 291 (Kazham), 0.5y off"
+  }
+ },
+ "251": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "252": {
+  "0": {
+   "scale": 1.25,
+   "source": "wiki map 21 (Norg), 1.2y off"
+  }
+ },
+ "253": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "254": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "256": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "257": {
+  "0": {
+   "scale": 1.25,
+   "source": "zone type 1"
+  }
+ },
+ "258": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "259": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "13": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "260": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "261": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "262": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "263": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "264": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "265": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "266": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "267": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "268": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "269": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "270": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "271": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "13": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "17": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  },
+  "18": {
+   "scale": 2.5,
+   "source": "zone type 256"
+  }
+ },
+ "272": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "273": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "274": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 4"
+  }
+ },
+ "275": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "3": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "4": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "5": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "6": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "7": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "8": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "9": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "10": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "11": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "12": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "13": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "14": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "15": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "16": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "276": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  },
+  "2": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "281": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "286": {
+  "0": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ },
+ "288": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "289": {
+  "0": {
+   "scale": 5.0,
+   "source": "zone type 2"
+  }
+ },
+ "291": {
+  "1": {
+   "scale": 2.5,
+   "source": "zone type 0"
+  }
+ }
+}

@@ -48,7 +48,7 @@ public sealed class SearchClient
     // SEARCHTYPE entry ids, shared by request and reply.
     private const int SName = 0x00, SArea = 0x01, SNation = 0x02, SJob = 0x03, SLevel = 0x04;
     private const int SRace = 0x05, SFlags1 = 0x06, SId = 0x08, SRank = 0x10, SComment = 0x11;
-    private const int SUnk0E = 0x0E, SFlags2 = 0x16, SLanguage = 0x17;
+    private const int SUnk0E = 0x0E, SFlags2 = 0x16, SLanguage = 0x17, SLinkshell = 0x0B;
 
     private readonly string _host;
     private readonly int _port;
@@ -64,6 +64,9 @@ public sealed class SearchClient
         public byte? Nation;       // 0..2
         public ushort[] Areas = Array.Empty<ushort>(); // zone ids, max 15
         public uint? Flags;        // SEARCH_FLAGS2 bitmask (party/linkshell/away/etc.)
+        public byte? MinRank, MaxRank;
+        public uint? CommentType;  // a comment category, 0x10..0x70; the server matches seacom_type & 0xF0
+        public uint? LinkshellId;  // members of this linkshell (the id from the worn item's extra data)
     }
 
     /// Run a query and return every player the server lists. Synchronous: the search connection is opened,
@@ -97,7 +100,8 @@ public sealed class SearchClient
             int before = results.Count;
             ParseResults(reply, results);
             Trace($"batch {batch}: {reply.Length} bytes, total={BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(0x0E))}, " +
-                  $"payload={BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(0x08))}, parsed +{results.Count - before}, final={final}");
+                  $"payload={BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(0x08))}, parsed +{results.Count - before}, final={final}, " +
+                  $"data {Convert.ToHexString(reply, 24, Math.Max(0, Math.Min(BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(0x08)), reply.Length) - 24))}");
             if (final) break;
             stream.Write(packet, 0, packet.Length);
         }
@@ -292,7 +296,11 @@ public sealed class SearchClient
     private static bool DecryptReply(byte[] p, uint nonce, uint tail)
     {
         int length = p.Length;
-        BlowfishFor(nonce, tail, true).DecipherBuffer(p, 8);
+        // The server enciphers (length - 12) / 4 words from byte 8, rounded down to whole blocks
+        // (search_handler::encrypt). Deciphering to the end of the buffer instead ran one block too far on
+        // a reply whose length is not a multiple of 8 and scrambled the stored hash, so roughly half of all
+        // searches failed their MD5 check depending on how many names came back.
+        BlowfishFor(nonce, tail, true).DecipherBuffer(p, 8, length - 12);
         var want = MD5.HashData(p.AsSpan(8, length - 28).ToArray());
         for (int i = 0; i < 16; i++) if (want[i] != p[length - 20 + i]) return false;
         return true;
@@ -325,6 +333,16 @@ public sealed class SearchClient
             w.Put(q.MaxLevel ?? 99, 8);
         }
         if (q.Race is byte race) { w.Put(SRace, 5); w.Put(0, 1); w.Put(1, 1); w.Put(race, 4); }
+        if (q.MinRank is not null || q.MaxRank is not null)
+        {
+            w.Put(SRank, 5); w.Put(0, 1); w.Put(1, 1);
+            w.Put(q.MinRank ?? 1, 8);
+            w.Put(q.MaxRank ?? 10, 8);
+        }
+        // The comment entry carries no sort or present bits, just the 32-bit category.
+        if (q.CommentType is uint ct) { w.Put(SComment, 5); w.Put(ct, 32); }
+        // Like the comment, the linkshell entry has no sort or present bits.
+        if (q.LinkshellId is uint lsid) { w.Put(SLinkshell, 5); w.Put(lsid, 32); }
         if (q.Flags is uint fl) { w.Put(SFlags2, 5); w.Put(fl, 32); }
         return w.ToArray();
     }
@@ -355,7 +373,18 @@ public sealed class SearchClient
         if (rd.Get(5) != SJob || rd.Get(1) != 0 || rd.Get(1) != 1 || rd.Get(5) != 20) return "FAIL bitreader job";
         if (rd.Get(5) != SLevel || rd.Get(1) != 0 || rd.Get(1) != 1 || rd.Get(8) != 70 || rd.Get(8) != 75)
             return "FAIL bitreader level";
-        return "PASS bitstream + reader round-trip";
+
+        // A live Find Member reply (Zzthenenfen, 2026-10-09): the entry's last byte is padding that once read
+        // as a second name, taking its letters from the trailer after it.
+        var reply = new byte[84];
+        System.Array.Fill(reply, (byte)0x55, 64, 20);
+        BinaryPrimitives.WriteUInt16LittleEndian(reply.AsSpan(0x08), 64);
+        Convert.FromHexString("2705DAF5D3465DD97766CBB823A0A1844420012B4004D000080001E7000000005800020002E00000").CopyTo(reply, 24);
+        var parsed = new List<SearchResult>();
+        ParseResults(reply, parsed);
+        if (parsed.Count != 1 || parsed[0].Name != "Zzthenenfen" || parsed[0].Zone != 116 || parsed[0].Flags2 != 0x8000)
+            return $"FAIL reply entry: {string.Join(",", System.Linq.Enumerable.Select(parsed, x => $"{x.Name}@{x.Zone}"))}";
+        return "PASS bitstream + reader round-trip + reply padding";
     }
 
     // --- bit-packed reply ---
@@ -380,6 +409,10 @@ public sealed class SearchClient
             var rd = new BitReader(p, bit);
             while (rd.Bit + 5 <= endBit)
             {
+                // The entry is padded to a whole byte with zero bits, and five or more of them read as a
+                // name entry (type 0) whose length and letters run on into the next entry or the trailer.
+                // A field that ends past the entry is that padding, so it is dropped.
+                var before = r;
                 int t = (int)rd.Get(5);
                 switch (t)
                 {
@@ -409,6 +442,7 @@ public sealed class SearchClient
                     case SLanguage: r = r with { Languages = (ushort)rd.Get(16) }; break;
                     default: rd.Bit = endBit; break; // unknown field: the rest of this entry is unreadable
                 }
+                if (rd.Bit > endBit) { r = before; break; }
             }
             if (!string.IsNullOrEmpty(r.Name)) into.Add(r);
             bit = endBit;

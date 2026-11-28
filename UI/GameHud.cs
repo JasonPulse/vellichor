@@ -11,22 +11,44 @@ namespace Vellichor.UI;
 /// </summary>
 public partial class GameHud : CanvasLayer
 {
+    /// Show the Vana'diel day and time under the location (/clock on, /clock off).
+    public bool ShowClock;
+
+    /// What the running event shows (its current line, or that it waits on the server); null when the event
+    /// VM is not running one, which leaves the numbered prompt.
+    public string? EventHint;
+    /// The event line waiting for Enter (speaker, text), shown in the dialog box; null hides it.
+    public (string Speaker, string Text)? DialogLine;
+    private PanelContainer _dialog = null!;
+    private Label _dialogName = null!, _dialogText = null!;
     private Label _name = null!, _job = null!, _hp = null!, _mp = null!, _tp = null!, _target = null!, _event = null!, _location = null!, _invite = null!;
     private ProgressBar _hpBar = null!, _mpBar = null!, _tpBar = null!, _xpBar = null!;
     private Label _xp = null!;
     private RichTextLabel _chat = null!;
+    // Retail's second log window (ui.log2): categories routed to it (chat.log2.<category>) show there instead.
+    private RichTextLabel _chat2 = null!;
+    private PanelContainer? _chat2Panel;
     private HBoxContainer _chatTabs = null!;
     private readonly System.Collections.Generic.List<Button> _chatTabBtns = new();
-    private int _chatFilter;   // 0=All, 1=Party, 2=Tell, 3=Linkshell, 4=Say/area
-    private static readonly string[] ChatFilters = { "All", "Party", "Tell", "LS", "Say" };
+    private int _chatFilter;   // 0=All, 1=Party, 2=Tell, 3=Linkshell, 4=Say/area, 5=Battle
+    private static readonly string[] ChatFilters = { "All", "Party", "Tell", "LS", "Say", "Battle" };
     private LineEdit _chatInput = null!;
     private Radar _radar = null!;
-    private int _lastChatCount = -1;
+    private long _lastChatCount = -1;
     private PanelContainer _partyPanel = null!;
     private VBoxContainer _partyBox = null!;
     private string _lastPartySig = "";
     /// Hand the status bar its icon sheet. Called once the DAT archive exists; without it the bar keeps
     /// showing effect names only.
+    /// The icon texture for a status id, from the status DAT or else the mapped spell-sheet icon.
+    private bool TryBuffIcon(ushort id, out ImageTexture tex)
+    {
+        foreach (var key in Vellichor.Dat.StatusIcons.KeysFor(id))
+            if (_buffIconTex.TryGetValue(key, out tex!)) return true;
+        tex = null!;
+        return false;
+    }
+
     public void SetBuffIcons(System.Collections.Generic.Dictionary<string, Vellichor.Dat.ImgTexture> sheet)
     {
         _buffIconTex = new System.Collections.Generic.Dictionary<string, ImageTexture>();
@@ -52,8 +74,7 @@ public partial class GameHud : CanvasLayer
         {
             ushort id = icons[slot];
             if (id is 0 or 255) continue;
-            string? iconName = Vellichor.Dat.StatusIcons.IconNameFor(id);
-            if (iconName is null || !_buffIconTex.TryGetValue(iconName, out var tex)) continue;
+            if (!TryBuffIcon(id, out var tex)) continue;
             var r = new TextureRect
             {
                 Texture = tex,
@@ -105,18 +126,9 @@ public partial class GameHud : CanvasLayer
     public System.Action? OnLogout;       // wired by Main to the graceful RequestQuit path
     public System.Action<uint>? OnTargetEntity; // click a party-window row to target that member
 
-    private static Color AllegianceColor(byte a) => a switch
-    {
-        0 => new Color(0.9f, 0.3f, 0.25f),      // mob (red)
-        1 => new Color(0.35f, 0.7f, 1f),        // player (blue)
-        >= 2 and <= 4 => new Color(0.4f, 0.9f, 0.45f), // npc (green)
-        _ => new Color(0.95f, 0.65f, 0.15f),    // beastmen/other (orange)
-    };
-
-    /// Wired by Main to actually send (channel byte, text). Send is flagged for live test.
-    public Action<byte, string>? OnSend;
-    /// Wired by Main to send a tell: (recipient name, message). From "/tell name msg" or "/t name msg".
-    public Action<string, string>? OnTell;
+    /// Wired by Main to the one typed-line handler. Every line from the chat box goes there whole, so a
+    /// channel prefix, a command such as /ma, and an addon's outgoing-text hook all see the same line.
+    public Action<string>? OnLine;
     /// True while the chat box has keyboard focus — Main pauses movement so WASD types, not walks.
     public bool ChatFocused => _chatInput is not null && _chatInput.HasFocus();
     public void FocusChat() => _chatInput?.GrabFocus();
@@ -131,10 +143,7 @@ public partial class GameHud : CanvasLayer
     }
     public void ReleaseChatFocus() { if (_chatInput is not null && _chatInput.HasFocus()) _chatInput.ReleaseFocus(); }
 
-    private static readonly string[] JobAbbr =
-        { "—", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG",
-          "SAM", "NIN", "DRG", "SMN", "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN" };
-    private static string Job(byte id) => id < JobAbbr.Length ? JobAbbr[id] : $"job{id}";
+    private static string Job(byte id) => Vellichor.UI.Menus.GameData.Job(id);
 
     // FFXI /check difficulty (0..6) -> the familiar con label.
     private static string ConName(int d) => d switch
@@ -143,14 +152,74 @@ public partial class GameHud : CanvasLayer
         4 => "Tough", 5 => "Very Tough", 6 => "Incredibly Tough", _ => $"con{d}",
     };
 
-    private static Color KindColor(byte k) => k switch
+    /// One message as BBCode with its inline colour codes applied. 0x1F n is the colour of message kind n
+    /// and 0x1E n a palette colour (ChatPalette has retail's tables); either lasts until the next code.
+    internal static string InlineColors(string msg, Color line)
     {
-        1 => new Color(1f, 0.6f, 0.2f),   // shout
-        3 => new Color(1f, 0.5f, 0.8f),   // tell
-        4 or 15 => new Color(0.4f, 0.8f, 1f), // party
-        5 => new Color(0.5f, 1f, 0.5f),   // linkshell
-        _ => new Color(0.9f, 0.9f, 0.9f), // say/area/system
+        var sb = new System.Text.StringBuilder();
+        bool open = false;
+        for (int i = 0; i < msg.Length; i++)
+        {
+            char ch = msg[i];
+            if ((ch == '\x1E' || ch == '\x1F') && i + 1 < msg.Length)
+            {
+                int n = msg[++i];
+                if (open) { sb.Append("[/color]"); open = false; }
+                if (ch == '\x1E' && ChatPalette.Inline(n) is { } fc)
+                { sb.Append($"[color=#{fc.ToRgba32():x8}]"); open = true; }
+                else if (ch == '\x1F')
+                { sb.Append($"[color=#{KindColor((byte)n).ToRgba32():x8}]"); open = true; }
+                continue;
+            }
+            if (ch == '\x7F' && i + 1 < msg.Length) { i++; continue; } // 0x7F n: game line markers, no glyph
+            // The log keeps wire bytes; a Shift-JIS pair (Battlemod's arrow 0x81 0xA8, Japanese names) is one
+            // character on screen, not two junk ones.
+            if (Vellichor.Net.ShiftJis.DecodeAt(msg, i) is { } sj)
+            {
+                sb.Append(sj.text.Replace("[", "[lb]"));
+                i += sj.used - 1;
+                continue;
+            }
+            if (ch == '[') { sb.Append("[lb]"); continue; }
+            if (ch < ' ' && ch != '\n') continue; // other control bytes (0x07 line hints, padding) draw nothing
+            sb.Append(ch);
+        }
+        if (open) sb.Append("[/color]");
+        return sb.ToString();
+    }
+
+    /// The colour category a log mode belongs to, as the Font Colors menu groups them. Each has a default
+    /// below and can be overridden with chat.color.<category> = RRGGBB (/chatcolor).
+    public static string KindCategory(byte mode) => mode switch
+    {
+        ChatModes.Shout or ChatModes.OwnShout or ChatModes.Yell or ChatModes.OwnYell => "shout",
+        ChatModes.Tell or ChatModes.OwnTell => "tell",
+        ChatModes.Party or ChatModes.OwnParty => "party",
+        ChatModes.Linkshell or ChatModes.OwnLinkshell or ChatModes.Linkshell2 or ChatModes.OwnLinkshell2 => "linkshell",
+        28 => "hurt_self",
+        20 => "hurt_other",
+        30 or 22 => "heal",
+        29 or 21 => "evade",
+        56 or 60 => "buff",
+        57 or 61 => "debuff",
+        59 or 63 => "resist",
+        0x32 => "battle",
+        0x79 or ChatModes.System => "system",
+        0x08 => "help",
+        _ => "say",
     };
+
+    /// The categories /chatcolor can override, one per Font Colors group above.
+    public static readonly string[] KindCategories =
+        { "say", "shout", "tell", "party", "linkshell", "hurt_self", "hurt_other", "heal", "evade", "buff",
+          "debuff", "resist", "battle", "system", "help" };
+
+    /// A mode's colour: the player's /chatcolor override for its category, else retail's default.
+    private static Color KindColor(byte mode)
+    {
+        string hex = Vellichor.Controls.ClientSettings.Get("chat.color." + KindCategory(mode)) ?? "";
+        return hex.Length == 6 && Color.HtmlIsValid(hex) ? Color.FromHtml(hex) : ChatPalette.Kind(mode);
+    }
 
     private Label _help = null!;
 
@@ -188,7 +257,7 @@ public partial class GameHud : CanvasLayer
 
     private void BuildHotbar()
     {
-        var box = new VBoxContainer();
+        var box = _hotbarBox = new VBoxContainer();
         box.SetAnchorsPreset(Control.LayoutPreset.CenterBottom);
         // Sits above the bottom-left stats panel rather than across it. Both are movable in HUD edit mode,
         // but the default should not ship overlapping.
@@ -215,7 +284,7 @@ public partial class GameHud : CanvasLayer
             _hotbar.AddChild(b);
             _hotbarSlots.Add(b);
         }
-        AddChild(box);
+        _frame.AddChild(box);
         RegisterMovable(box, "hotbar");
         RefreshHotbar();
     }
@@ -236,6 +305,7 @@ public partial class GameHud : CanvasLayer
     {
         _hotPalette = (_hotPalette + 1) % Vellichor.Controls.Macros.Palettes;
         RefreshHotbar();
+        GD.Print($"[hotbar] palette {_hotPalette + 1}");
     }
 
     /// Redraw the slot labels from the macro store. Called on build, on a palette change, and after the
@@ -353,7 +423,7 @@ public partial class GameHud : CanvasLayer
                     handle.Position = target.GetRect().Position;
                 }
             };
-            AddChild(handle);
+            _frame.AddChild(handle);
             _handles.Add(handle);
         }
     }
@@ -379,14 +449,34 @@ public partial class GameHud : CanvasLayer
 
     // Whether a chat line's FFXI channel passes the active filter. Kinds: 0=Say,1=Shout,3=Tell,
     // 4/15=Party,5=Linkshell,6=Say(area),26=Emote.
-    private bool ChatLinePasses(byte kind) => _chatFilter switch
+    // Tabs and colours key on retail log modes (XiHeadless.Game.ChatModes), own lines and others' alike.
+    private bool ChatLinePasses(byte mode) => !HiddenByFilter(mode) && _chatFilter switch
     {
-        1 => kind is 4 or 15,
-        2 => kind == 3,
-        3 => kind == 5,
-        4 => kind is 0 or 1 or 6 or 26,
+        1 => mode is ChatModes.Party or ChatModes.OwnParty,
+        2 => mode is ChatModes.Tell or ChatModes.OwnTell,
+        3 => mode is ChatModes.Linkshell or ChatModes.OwnLinkshell or ChatModes.Linkshell2 or ChatModes.OwnLinkshell2,
+        4 => mode is ChatModes.Say or ChatModes.OwnSay or ChatModes.Shout or ChatModes.OwnShout
+                  or ChatModes.Yell or ChatModes.OwnYell or ChatModes.Emote or ChatModes.OwnEmote,
+        5 => IsBattleMode(mode),
         _ => true,
     };
+
+    /// Retail's per-type chat filters (chat.filter.*), for other players' conversation and system lines, by
+    /// retail log mode. The battle, item drop, experience and sales filters are not mapped to modes yet.
+    private static bool HiddenByFilter(byte mode)
+    {
+        string? key = mode switch
+        {
+            9 => "say", 10 => "shout", 11 => "yell", 12 => "tell", 13 => "party", 14 => "linkshell",
+            214 => "linkshell2", 15 => "emote", 200 => "system", _ => null,
+        };
+        return key is not null && Vellichor.Controls.ClientSettings.GetInt("chat.filter." + key, 0) == 1;
+    }
+
+    /// Combat and effect lines, by retail log mode (Windower's chat table): 20 to 149 and 160 to 199, which
+    /// leaves out conversation (1 to 15), NPC dialog (150, 151) and system lines (200 and up). Retail keeps
+    /// these apart with its second log window; here it is a tab.
+    private static bool IsBattleMode(byte mode) => mode is (>= 20 and <= 149) or (>= 160 and <= 199);
     public void SetRebindHint(string text) { if (_rebindHint is not null) _rebindHint.Text = text; }
 
     /// Show the graceful-logout countdown overlay (called when a logout / window-close begins). The
@@ -397,18 +487,76 @@ public partial class GameHud : CanvasLayer
         _logoutOverlay.Visible = true;
     }
 
+    private VBoxContainer? _hotbarBox;
+
+    /// Retail's macro palette display (ui.macro_palette): 1 always shown (ours, the default), 2 shown only
+    /// while Ctrl or Alt is held (retail), 0 hidden. The keys fire their macros either way.
+    private void PaletteTick()
+    {
+        if (_hotbarBox is null) return;
+        int mode = Vellichor.Controls.ClientSettings.GetInt("ui.macro_palette", 1);
+        _hotbarBox.Visible = mode == 1 || (mode == 2 && (Input.IsKeyPressed(Key.Ctrl) || Input.IsKeyPressed(Key.Alt)));
+    }
+
+    private Label _held = new() { Visible = false, AutowrapMode = TextServer.AutowrapMode.WordSmart };
+    private long _heldSeq;
+    private ulong _heldUntil;
+
+    private PanelContainer? _chatPanel;
+    private ulong _lastChatMs;
+
+    /// The log's opacity (ui.chat_opacity), and retail's idle hide: with ui.chat_idle_fade above 0, the
+    /// log fades out that many seconds after its last new line, and comes back with the next line or when
+    /// the chat box takes focus.
+    private void ChatFadeTick(double delta)
+    {
+        if (_held.Visible && Time.GetTicksMsec() > _heldUntil) _held.Visible = false;
+        if (_chatPanel is null) return;
+        float full = Mathf.Clamp(Vellichor.Controls.ClientSettings.GetInt("ui.chat_opacity", 90) / 100f, 0.1f, 1f);
+        int idle = Vellichor.Controls.ClientSettings.GetInt("ui.chat_idle_fade", 0);
+        bool hide = idle > 0 && !ChatFocused && Time.GetTicksMsec() - _lastChatMs > (ulong)idle * 1000;
+        var m = _chatPanel.Modulate;
+        m.A = Mathf.MoveToward(m.A, hide ? 0f : full, (float)delta * 2f);
+        _chatPanel.Modulate = m;
+        if (_chat2Panel is not null) _chat2Panel.Modulate = m;   // the second window fades with the first
+    }
+
     public override void _Process(double delta)
     {
+        LayoutFrame();
+        ChatFadeTick(delta);
+        PaletteTick();
         if (_logoutRemaining < 0) return;
         _logoutRemaining -= delta;
         int s = System.Math.Max(0, (int)System.Math.Ceiling(_logoutRemaining));
         _logoutLabel.Text = s > 0
-            ? $"Logging out…\n\nSaving your character with the server.\nPlease wait {s}s — do not force-quit.\n(closing early orphans the session)"
+            ? $"Logging out…\n\nSaving your character with the server.\nPlease wait {s}s. Do not force-quit.\n(closing early orphans the session)"
             : "Logout complete. Closing…";
+    }
+
+    /// Everything the HUD draws hangs off this frame. It fills the window, or with ui.interface_aspect = 1
+    /// it is a 16:9 box centred in it, so an ultrawide window widens the 3D view and keeps the interface
+    /// where a 16:9 screen would put it.
+    private readonly Control _frame = new() { Name = "Frame", MouseFilter = Control.MouseFilterEnum.Ignore };
+    private int _frameVersion = -1;
+    private Vector2 _frameWindow;
+
+    private void LayoutFrame()
+    {
+        var win = GetViewport().GetVisibleRect().Size;
+        if (_frameVersion == Vellichor.Controls.ClientSettings.Version && win == _frameWindow) return;
+        _frameVersion = Vellichor.Controls.ClientSettings.Version;
+        _frameWindow = win;
+        bool narrow = Vellichor.Controls.ClientSettings.GetInt("ui.interface_aspect", 0) == 1 && win.X > win.Y * 16f / 9f;
+        float w = narrow ? win.Y * 16f / 9f : win.X;
+        _frame.Position = new Vector2((win.X - w) / 2f, 0);
+        _frame.Size = new Vector2(w, win.Y);
     }
 
     public override void _Ready()
     {
+        AddChild(_frame);
+        LayoutFrame();
         Vellichor.Controls.HudLayout.Load(); // saved element offsets, applied in RegisterMovable
         ApplyUiScale();                       // global ui.scale setting (per-element scale is separate)
         // Controls cheat-sheet (F1), hidden by default.
@@ -429,21 +577,21 @@ public partial class GameHud : CanvasLayer
         _help.OffsetLeft = -220; _help.OffsetRight = 220; _help.OffsetTop = 80;
         _help.AddThemeFontSizeOverride("font_size", 15);
         _help.AddThemeColorOverride("font_color", new Color(0.95f, 0.95f, 0.8f));
-        AddChild(_help);
+        _frame.AddChild(_help);
 
         // --- stats panel (bottom-left) ---
         var panel = new PanelContainer();
         panel.SetAnchorsPreset(Control.LayoutPreset.BottomLeft);
         panel.Position = new Vector2(16, -176);
         panel.CustomMinimumSize = new Vector2(280, 0);
-        AddChild(panel);
+        _frame.AddChild(panel);
         RegisterMovable(panel, "stats");
         var vb = new VBoxContainer(); vb.AddThemeConstantOverride("separation", 3);
         var mc = new MarginContainer();
         foreach (var s in new[] { "margin_left", "margin_right", "margin_top", "margin_bottom" }) mc.AddThemeConstantOverride(s, 10);
         mc.AddChild(vb); panel.AddChild(mc);
 
-        _name = new Label { Text = "—" }; _name.AddThemeFontSizeOverride("font_size", 18); vb.AddChild(_name);
+        _name = new Label { Text = "" }; _name.AddThemeFontSizeOverride("font_size", 18); vb.AddChild(_name);
         _job = new Label { Text = "" }; vb.AddChild(_job);
         (_hpBar, _hp) = Bar(vb, "HP", new Color(0.85f, 0.25f, 0.2f));
         (_mpBar, _mp) = Bar(vb, "MP", new Color(0.3f, 0.5f, 0.95f));
@@ -461,7 +609,7 @@ public partial class GameHud : CanvasLayer
         _target.SetAnchorsPreset(Control.LayoutPreset.CenterTop);
         _target.Position = new Vector2(-100, 24); _target.CustomMinimumSize = new Vector2(200, 0);
         _target.AddThemeFontSizeOverride("font_size", 16);
-        AddChild(_target);
+        _frame.AddChild(_target);
         RegisterMovable(_target, "target");
 
         // Cutscene/event banner (top-center). Phase 1: indicator only; full playback is a milestone.
@@ -470,7 +618,27 @@ public partial class GameHud : CanvasLayer
         _event.Position = new Vector2(-220, 52); _event.CustomMinimumSize = new Vector2(440, 0);
         _event.AddThemeColorOverride("font_color", new Color(1f, 0.9f, 0.5f));
         _event.AddThemeFontSizeOverride("font_size", 15);
-        AddChild(_event);
+        _frame.AddChild(_event);
+
+        // NPC dialog box (bottom-center, above the hotbar): the event's current line with the speaker's name,
+        // shown while the line waits for Enter. The chat log keeps every line as well.
+        _dialog = new PanelContainer { Visible = false, CustomMinimumSize = new Vector2(620, 0) };
+        _dialog.SetAnchorsPreset(Control.LayoutPreset.CenterBottom);
+        _dialog.Position = new Vector2(-310, -260);
+        var dialogBox = new VBoxContainer();
+        _dialog.AddChild(dialogBox);
+        _dialogName = new Label();
+        _dialogName.AddThemeColorOverride("font_color", new Color(1f, 0.9f, 0.5f));
+        _dialogName.AddThemeFontSizeOverride("font_size", 15);
+        dialogBox.AddChild(_dialogName);
+        _dialogText = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, CustomMinimumSize = new Vector2(600, 0) };
+        _dialogText.AddThemeFontSizeOverride("font_size", 16);
+        dialogBox.AddChild(_dialogText);
+        var more = new Label { Text = "[Enter]", HorizontalAlignment = HorizontalAlignment.Right };
+        more.AddThemeColorOverride("font_color", new Color(0.7f, 0.7f, 0.7f));
+        dialogBox.AddChild(more);
+        _frame.AddChild(_dialog);
+        RegisterMovable(_dialog, "dialog");
 
         // Party-invite prompt (top-center, below the event banner).
         _invite = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Center };
@@ -478,7 +646,7 @@ public partial class GameHud : CanvasLayer
         _invite.Position = new Vector2(-260, 80); _invite.CustomMinimumSize = new Vector2(520, 0);
         _invite.AddThemeColorOverride("font_color", new Color(0.5f, 1f, 0.6f));
         _invite.AddThemeFontSizeOverride("font_size", 16);
-        AddChild(_invite);
+        _frame.AddChild(_invite);
 
         // Zone name + coordinates, top-right (below the radar).
         _location = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Right };
@@ -486,7 +654,7 @@ public partial class GameHud : CanvasLayer
         _location.OffsetLeft = -320; _location.OffsetRight = -16; _location.OffsetTop = 210;
         _location.AddThemeFontSizeOverride("font_size", 14);
         _location.AddThemeColorOverride("font_color", new Color(0.9f, 0.92f, 0.8f));
-        AddChild(_location);
+        _frame.AddChild(_location);
         RegisterMovable(_location, "location");
 
         // Sell-confirm prompt (center, below the invite prompt). Shown when a shop appraisal is in.
@@ -495,7 +663,7 @@ public partial class GameHud : CanvasLayer
         _sellPrompt.Position = new Vector2(-280, 110); _sellPrompt.CustomMinimumSize = new Vector2(560, 0);
         _sellPrompt.AddThemeColorOverride("font_color", new Color(1f, 0.85f, 0.4f));
         _sellPrompt.AddThemeFontSizeOverride("font_size", 16);
-        AddChild(_sellPrompt);
+        _frame.AddChild(_sellPrompt);
 
         // Rebind-capture hint (center screen), shown while the Config menu is waiting for a key.
         _rebindHint = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Center };
@@ -503,7 +671,7 @@ public partial class GameHud : CanvasLayer
         _rebindHint.Position = new Vector2(-280, 160); _rebindHint.CustomMinimumSize = new Vector2(560, 0);
         _rebindHint.AddThemeColorOverride("font_color", new Color(0.6f, 0.9f, 1f));
         _rebindHint.AddThemeFontSizeOverride("font_size", 18);
-        AddChild(_rebindHint);
+        _frame.AddChild(_rebindHint);
 
         // Active status effects, top-right under the location line (wraps; names, not icons yet).
         _buffs = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Right, AutowrapMode = TextServer.AutowrapMode.WordSmart };
@@ -511,7 +679,7 @@ public partial class GameHud : CanvasLayer
         _buffs.OffsetLeft = -320; _buffs.OffsetRight = -16; _buffs.OffsetTop = 292;
         _buffs.AddThemeFontSizeOverride("font_size", 13);
         _buffs.AddThemeColorOverride("font_color", new Color(0.7f, 0.9f, 1f));
-        AddChild(_buffs);
+        _frame.AddChild(_buffs);
         RegisterMovable(_buffs, "buffs");
 
         // Icon row sits directly above the name line: mapped effects show as icons, the rest stay as text,
@@ -521,7 +689,7 @@ public partial class GameHud : CanvasLayer
         _buffIcons.OffsetLeft = -304; _buffIcons.OffsetRight = -16; _buffIcons.OffsetTop = 232;
         _buffIcons.AddThemeConstantOverride("h_separation", 2);
         _buffIcons.AddThemeConstantOverride("v_separation", 2);
-        AddChild(_buffIcons);
+        _frame.AddChild(_buffIcons);
         RegisterMovable(_buffIcons, "bufficons");
 
         // Logout button, top-right corner.
@@ -530,13 +698,13 @@ public partial class GameHud : CanvasLayer
         logoutBtn.OffsetLeft = -104; logoutBtn.OffsetRight = -16; logoutBtn.OffsetTop = 12;
         logoutBtn.FocusMode = Control.FocusModeEnum.None; // keyboard nav shouldn't land here
         logoutBtn.Pressed += () => OnLogout?.Invoke();
-        AddChild(logoutBtn);
+        _frame.AddChild(logoutBtn);
 
         // Full-screen logout countdown overlay (hidden until a graceful logout starts).
         _logoutOverlay = new ColorRect { Color = new Color(0, 0, 0, 0.75f), Visible = false };
         _logoutOverlay.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         _logoutOverlay.MouseFilter = Control.MouseFilterEnum.Stop;
-        AddChild(_logoutOverlay);
+        _frame.AddChild(_logoutOverlay);
         _logoutLabel = new Label { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         _logoutLabel.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         _logoutLabel.AddThemeFontSizeOverride("font_size", 26);
@@ -544,16 +712,34 @@ public partial class GameHud : CanvasLayer
         _logoutOverlay.AddChild(_logoutLabel);
 
         // --- chat window (bottom, above stats) ---
-        var chatPanel = new PanelContainer();
+        var chatPanel = _chatPanel = new PanelContainer();
         chatPanel.SetAnchorsPreset(Control.LayoutPreset.BottomLeft);
         chatPanel.Position = new Vector2(16, -430); chatPanel.CustomMinimumSize = new Vector2(460, 250);
-        chatPanel.Modulate = new Color(1, 1, 1, 0.9f);
-        AddChild(chatPanel);
+        chatPanel.Modulate = new Color(1, 1, 1,
+            Mathf.Clamp(Vellichor.Controls.ClientSettings.GetInt("ui.chat_opacity", 90) / 100f, 0.1f, 1f));
+        _frame.AddChild(chatPanel);
         RegisterMovable(chatPanel, "chat");
+        // The held line sits just above the log (retail's Hold).
+        _held.SetAnchorsPreset(Control.LayoutPreset.BottomLeft);
+        _held.Position = new Vector2(16, -500); _held.CustomMinimumSize = new Vector2(460, 0);
+        _held.AddThemeFontSizeOverride("font_size", 14);
+        _frame.AddChild(_held);
+        RegisterMovable(_held, "held");
         _chat = new RichTextLabel { BbcodeEnabled = true, ScrollFollowing = true, FitContent = false };
         var cm = new MarginContainer();
         foreach (var s in new[] { "margin_left", "margin_right", "margin_top", "margin_bottom" }) cm.AddThemeConstantOverride(s, 8);
         cm.AddChild(_chat); chatPanel.AddChild(cm);
+        var chat2Panel = _chat2Panel = new PanelContainer();
+        chat2Panel.SetAnchorsPreset(Control.LayoutPreset.BottomLeft);
+        chat2Panel.Position = new Vector2(16, -700); chat2Panel.CustomMinimumSize = new Vector2(460, 180);
+        chat2Panel.Modulate = chatPanel.Modulate;
+        _chat2 = new RichTextLabel { BbcodeEnabled = true, ScrollFollowing = true, FitContent = false };
+        var cm2 = new MarginContainer();
+        foreach (var s in new[] { "margin_left", "margin_right", "margin_top", "margin_bottom" }) cm2.AddThemeConstantOverride(s, 8);
+        cm2.AddChild(_chat2); chat2Panel.AddChild(cm2);
+        chat2Panel.Visible = Log2On;
+        _frame.AddChild(chat2Panel);
+        RegisterMovable(chat2Panel, "chat2");
 
         // Chat filter toggle (top-right of the chat panel): cycles which channels the log shows.
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_CHATFILTER") is { } cf && int.TryParse(cf, out var cfi))
@@ -572,7 +758,7 @@ public partial class GameHud : CanvasLayer
             _chatTabs.AddChild(b);
             _chatTabBtns.Add(b);
         }
-        AddChild(_chatTabs);
+        _frame.AddChild(_chatTabs);
         RegisterMovable(_chatTabs, "chattabs");
         RefreshChatTabs();
 
@@ -586,46 +772,32 @@ public partial class GameHud : CanvasLayer
             t = t.Trim();
             if (t.Length > 0)
             {
-                // "/tell name msg" (or "/t name msg") sends a tell; other prefixes pick a channel.
-                if ((t.StartsWith("/tell ") || t.StartsWith("/t ")) && OnTell is not null)
-                {
-                    string rest = t[(t.IndexOf(' ') + 1)..].TrimStart();
-                    int sp = rest.IndexOf(' ');
-                    if (sp > 0) OnTell(rest[..sp], rest[(sp + 1)..]);
-                }
-                else if (OnSend is not null)
-                {
-                    byte mode = 0; string msg = t;
-                    if (t.StartsWith("/p ")) { mode = 4; msg = t[3..]; }
-                    else if (t.StartsWith("/sh ")) { mode = 1; msg = t[4..]; }
-                    else if (t.StartsWith("/l2 ")) { mode = 27; msg = t[4..]; } // linkshell 2
-                    else if (t.StartsWith("/l ")) { mode = 5; msg = t[3..]; }   // linkshell 1
-                    else if (t.StartsWith("/y ")) { mode = 26; msg = t[3..]; }  // yell
-                    else if (t.StartsWith("/s ")) { mode = 0; msg = t[3..]; }
-                    OnSend(mode, msg);
-                }
+                OnLine?.Invoke(t);
             }
             _chatInput.Clear();
             _chatInput.ReleaseFocus();
         };
-        AddChild(_chatInput);
+        _frame.AddChild(_chatInput);
         RegisterMovable(_chatInput, "chatinput");
 
         _radar = new Radar();
-        AddChild(_radar);
+        _frame.AddChild(_radar);
         RegisterMovable(_radar, "radar");
+        _radar.SetArt(_minimapArt, _minimapWorld);
+        _radar.Visible = Vellichor.Controls.ClientSettings.GetInt("ui.show_radar", 1) != 0;
 
         // --- party window (top-left) --- shown only while in a party; self + members with HP%/MP%.
         _partyPanel = new PanelContainer { Visible = false };
         _partyPanel.SetAnchorsPreset(Control.LayoutPreset.TopLeft);
         _partyPanel.Position = new Vector2(16, 16);
         _partyPanel.CustomMinimumSize = new Vector2(210, 0);
-        AddChild(_partyPanel);
+        _frame.AddChild(_partyPanel);
         _partyBox = new VBoxContainer(); _partyBox.AddThemeConstantOverride("separation", 4);
         var pm = new MarginContainer();
         foreach (var s in new[] { "margin_left", "margin_right", "margin_top", "margin_bottom" }) pm.AddThemeConstantOverride(s, 8);
         pm.AddChild(_partyBox); _partyPanel.AddChild(pm);
         RegisterMovable(_partyPanel, "party");
+        _partyPanel.Visible = Vellichor.Controls.ClientSettings.GetInt("ui.show_party_list", 1) != 0;
 
         // HUD edit-mode banner (hidden until edit mode is toggled).
         _editBanner = new Label { Text = "HUD EDIT MODE   drag to move (snaps to grid)  ·  wheel: scale  ·  shift+wheel: opacity  ·  Insert: done", HorizontalAlignment = HorizontalAlignment.Center, Visible = false };
@@ -633,7 +805,7 @@ public partial class GameHud : CanvasLayer
         _editBanner.Position = new Vector2(-320, 4); _editBanner.CustomMinimumSize = new Vector2(640, 0);
         _editBanner.AddThemeColorOverride("font_color", new Color(0.6f, 0.9f, 1f));
         _editBanner.AddThemeFontSizeOverride("font_size", 16);
-        AddChild(_editBanner);
+        _frame.AddChild(_editBanner);
     }
 
     // One compact party row: name + HP%/MP% mini-bars. Rebuilt when the party updates (roster is tiny).
@@ -690,8 +862,7 @@ public partial class GameHud : CanvasLayer
             foreach (ushort id in effects)
             {
                 if (id is 0 or 255) continue;
-                string? icon = Vellichor.Dat.StatusIcons.IconNameFor(id);
-                if (icon is null || !_buffIconTex.TryGetValue(icon, out var tex)) continue;
+                if (!TryBuffIcon(id, out var tex)) continue;
                 row.AddChild(new TextureRect
                 {
                     Texture = tex,
@@ -705,6 +876,16 @@ public partial class GameHud : CanvasLayer
         }
         return box;
     }
+
+    /// The zone's painted map for the radar, or null to clear it (see Radar.SetArt).
+    public void SetMinimapArt(Texture2D? art, Rect2? world)
+    {
+        // Kept, because the zone can load before the HUD builds its radar.
+        _minimapArt = art; _minimapWorld = world;
+        _radar?.SetArt(art, world);
+    }
+    private Texture2D? _minimapArt;
+    private Rect2? _minimapWorld;
 
     private static (ProgressBar, Label) Bar(VBoxContainer parent, string tag, Color col)
     {
@@ -728,13 +909,14 @@ public partial class GameHud : CanvasLayer
             {
                 if (!string.IsNullOrEmpty(ws.MyName) && e.Name == ws.MyName) continue;
                 var g = new Vector3(-e.X, Vellichor.Render.EntityRenderer.YSign * e.Y, e.Z);
-                dots.Add((new Vector2(g.X - playerGodot.X, g.Z - playerGodot.Z), AllegianceColor(e.Allegiance)));
+                dots.Add((new Vector2(g.X - playerGodot.X, g.Z - playerGodot.Z), Vellichor.Render.EntityRenderer.ColorFor(e)));
             }
         }
         catch { }
         _radar.SetDots(dots);
+        _radar.SetPlayer(new Vector2(-playerGodot.X, playerGodot.Z));
 
-        _name.Text = string.IsNullOrEmpty(ws.MyName) ? "—" : ws.MyName;
+        _name.Text = ws.MyName ?? "";
         _job.Text = ws.MainJob > 0
             ? $"Lv{ws.MainJobLevel} {Job(ws.MainJob)}/{Job(ws.SubJob)} · {ws.Gil:N0} gil"
             : "";
@@ -742,7 +924,7 @@ public partial class GameHud : CanvasLayer
         _mpBar.MaxValue = Math.Max(1, ws.MaxMp); _mpBar.Value = ws.Mp; _mp.Text = $"{ws.Mp}/{ws.MaxMp}";
         _tpBar.MaxValue = 3000; _tpBar.Value = ws.Tp; _tp.Text = $"{ws.Tp}";
         _xpBar.MaxValue = Math.Max(1, (int)ws.ExpNext); _xpBar.Value = Math.Min((int)ws.ExpNow, (int)ws.ExpNext);
-        _xp.Text = ws.ExpNext > 0 ? $"{ws.ExpNow}/{ws.ExpNext}" : "—";
+        _xp.Text = ws.ExpNext > 0 ? $"{ws.ExpNow}/{ws.ExpNext}" : "";
 
         // target
         _target.Text = "";
@@ -841,7 +1023,7 @@ public partial class GameHud : CanvasLayer
                 sig.Append(id).Append(',');
                 // Icons carry the mapped effects; the text line is the fallback for the rest, so nothing is
                 // silently dropped and the two do not say the same thing twice.
-                if (Vellichor.Dat.StatusIcons.IconNameFor(id) is null || _buffIconTex.Count == 0)
+                if (!TryBuffIcon(id, out _))
                     names.Add(Vellichor.UI.Menus.GameData.StatusName(id));
             }
             if (sig.ToString() != _lastBuffSig)
@@ -854,9 +1036,16 @@ public partial class GameHud : CanvasLayer
         }
         catch { }
 
-        _event.Text = ws.EventActive
-            ? $"In event #{ws.EventId}   press 0-9 to answer, Esc to leave   (option text needs the event script)"
-            : "";
+        _dialog.Visible = DialogLine is not null;
+        if (DialogLine is { } dl && _dialogText.Text != dl.Text)
+        {
+            _dialogName.Text = dl.Speaker;
+            _dialogName.Visible = dl.Speaker.Length > 0;
+            _dialogText.Text = dl.Text;
+        }
+        _event.Text = EventHint ?? (ws.EventActive
+            ? $"In event #{ws.EventId}   press 0-9 to answer, Esc to leave   (no script for this event)"
+            : "");
         // One prompt line, shared. A party invite and a trade cannot both be pending in a way that matters,
         // and two overlapping banners would be worse than one.
         if (ws.PartyInvitePending)
@@ -881,26 +1070,108 @@ public partial class GameHud : CanvasLayer
         else _sellPrompt.Text = "";
 
         string zname = Vellichor.Render.ZoneCatalog.NameFor(ws.ZoneId) ?? (ws.ZoneId > 0 ? $"Zone {ws.ZoneId}" : "");
+        // The same rule the zone loader uses: the flag counts only where Mog Houses exist.
+        if (ws.MogHouseModel != 0 && Vellichor.UI.Menus.GameData.HasMogHouse(ws.ZoneId)) zname = $"Mog House ({zname})";
         _location.Text = zname.Length == 0 ? "" : $"{zname}\n({ws.X:0}, {ws.Y:0}, {ws.Z:0})";
+        // The on-screen clock (/clock on): Vana'diel day and time under the location.
+        if (ShowClock && ws.GameTimeKnown)
+            _location.Text += $"\n{XiHeadless.Game.WorldState.VanaDayNames[ws.VanaDay]} {ws.VanaHour:00}:{ws.VanaMinute:00}";
+        // Wide Scan tracking readout: what is tracked, how far and which way.
+        // Tracked (0x0F5): State 1 is tracking; 2 lost and 3 ended show nothing.
+        if (ws.Tracked is { State: 1 } tr)
+        {
+            double tdx = tr.X - ws.X, tdz = tr.Z - ws.Z;
+            string tname = ws.WideScan.TryGetValue(tr.Index, out var wm) && wm.Name.Length > 0 ? wm.Name : $"#{tr.Index}";
+            _location.Text += $"\nTracking {tname}: {System.Math.Sqrt(tdx * tdx + tdz * tdz):0}y {Vellichor.UI.Menus.WidescanMenu.Compass(tdx, tdz)}";
+        }
 
         // chat — rebuild only when it changed
-        int count;
-        try { count = ws.ChatLog.Count; } catch { return; }
+        long count = ws.ChatSeq;
         if (count == _lastChatCount) return;
         _lastChatCount = count;
+        _lastChatMs = Time.GetTicksMsec();
         ChatLine[] lines;
         try { lines = System.Linq.Enumerable.ToArray(ws.ChatLog); } catch { return; }
         var shown = new System.Collections.Generic.List<ChatLine>();
-        foreach (var l in lines) if (ChatLinePasses(l.Kind)) shown.Add(l);
+        var shown2 = new System.Collections.Generic.List<ChatLine>();
+        bool log2 = Log2On;
+        foreach (var l in lines)
+        {
+            if (!ChatLinePasses(l.Kind)) continue;
+            (log2 && RoutedToLog2(l.Kind) ? shown2 : shown).Add(l);
+        }
+        // Retail's Hold: the newest line of a held category (chat.hold.<category> = 1) is pinned above the
+        // log for a few seconds, so it can be read while the log scrolls past it.
+        int fresh = (int)System.Math.Min(lines.Length, count - _heldSeq);
+        _heldSeq = count;
+        for (int i = lines.Length - 1; i >= lines.Length - fresh; i--)
+        {
+            var hl = lines[i];
+            if (Vellichor.Controls.ClientSettings.GetInt("chat.hold." + KindCategory(hl.Kind), 0) != 1) continue;
+            _held.Text = hl.Message;   // already the line as printed, sender included
+            _held.AddThemeColorOverride("font_color", KindColor(hl.Kind));
+            _held.Visible = true;
+            _heldUntil = Time.GetTicksMsec() + 6000;
+            break;
+        }
+        _chat.Text = RenderLog(ws, shown);
+        if (_chat2Panel is not null) _chat2Panel.Visible = log2;
+        if (log2) _chat2.Text = RenderLog(ws, shown2);
+    }
+
+    /// ui.log2: retail's second log window is open.
+    private static bool Log2On => Vellichor.Controls.ClientSettings.GetInt("ui.log2", 0) != 0;
+
+    /// Whether a line's category goes to the second window (chat.log2.<category>). Unset, the battle
+    /// categories go there and conversation stays in the first, the usual split.
+    private static bool RoutedToLog2(byte kind)
+    {
+        string cat = KindCategory(kind);
+        bool battle = cat is "hurt_self" or "hurt_other" or "heal" or "evade" or "buff" or "debuff" or "resist" or "battle";
+        return Vellichor.Controls.ClientSettings.GetInt("chat.log2." + cat, battle ? 1 : 0) != 0;
+    }
+
+    /// One log window's text: the newest ui.log_lines of these lines, coloured and filtered as retail does.
+    private string RenderLog(XiHeadless.Game.WorldState ws, System.Collections.Generic.List<ChatLine> shown)
+    {
+        // ui.log_lines is how many lines are kept on screen, and ui.timestamps prints the local time each line
+        // arrived in front of it: 0 off, 1 HH:MM, 2 HH:MM:SS, the same three retail offers, and like retail
+        // only on player communication. It used to print the time of drawing, so every line read "now".
+        int keep = Math.Clamp(Vellichor.Controls.ClientSettings.GetInt("ui.log_lines", 200), 10, 2000);
+        int stamp = Vellichor.Controls.ClientSettings.GetInt("ui.timestamps", 0);
         var sb = new System.Text.StringBuilder();
-        int start = Math.Max(0, shown.Count - 200); // scrollback depth (RichTextLabel scrolls)
+        int start = Math.Max(0, shown.Count - keep);
+        var wallNow = System.DateTime.Now;
         for (int i = start; i < shown.Count; i++)
         {
             var l = shown[i];
             var c = KindColor(l.Kind);
-            string who = string.IsNullOrEmpty(l.Sender) ? "" : $"{l.Sender}: ";
-            sb.Append($"[color=#{c.ToRgba32():x8}]{who}{l.Message.Replace("[", "(")}[/color]\n");
+            // Other players' lines go through retail's Language and Term filters.
+            string msg = l.Message;
+            if (l.Kind is (>= 9 and <= 15) or 214)
+            {
+                if (Vellichor.Controls.ChatFilter.Apply(msg) is not { } kept) continue;
+                msg = kept;
+            }
+            string when = "";
+            if (stamp > 0 && IsPlayerChat(l.Kind))
+            {
+                var at = wallNow - System.TimeSpan.FromMilliseconds(Math.Max(0, ws.NowMs - l.Ms));
+                when = at.ToString(stamp == 1 ? "HH:mm " : "HH:mm:ss ");
+            }
+            // The message is already the line as the game prints it, sender included (ChatModes.Format).
+            string body = InlineColors(msg, c);
+            if (IsPlayerChat(l.Kind)) body = AutoTranslateBraces.Replace(body, "[color=#40e040]{[/color]$1[color=#e04040]}[/color]");
+            sb.Append($"[color=#{c.ToRgba32():x8}]{when}{body}[/color]\n");
         }
-        _chat.Text = sb.ToString();
+        return sb.ToString();
     }
+
+    /// An auto-translate phrase as AutoTranslate.Decode writes it ("{Hello!}"). Retail draws the opening brace
+    /// green and the closing one red around the phrase.
+    private static readonly System.Text.RegularExpressions.Regex AutoTranslateBraces =
+        new(@"\{([^{}\[\]\n]+)\}", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// Say, shout, yell, tell, party and linkshell lines, ours and others': what retail timestamps.
+    private static bool IsPlayerChat(byte k) => k is (>= 1 and <= 6) or (>= 9 and <= 14) or 213 or 214;
 }

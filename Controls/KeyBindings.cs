@@ -7,7 +7,7 @@ namespace Vellichor.Controls;
 public enum GameAction
 {
     MainMenu, Magic, Abilities, WeaponSkill, Items, Attack, RangedAttack, Check, Rest, Target, Sit,
-    Follow, AutoRun, Walk, EditHud, Help, Map, HotbarPalette,
+    Follow, AutoRun, Walk, EditHud, Help, Map, HotbarPalette, FirstPerson, LockOn, MoveForward, MoveBack, MoveLeft, MoveRight,
 }
 
 /// Loads, stores and persists the key (plus Ctrl modifier) bound to each <see cref="GameAction"/>.
@@ -36,10 +36,31 @@ public static class KeyBindings
         [GameAction.EditHud]     = (Key.Insert, false),
         [GameAction.Help]        = (Key.F1, false),
         [GameAction.Map]         = (Key.M, false),
-        [GameAction.HotbarPalette] = (Key.Tab, false),
+        // Ctrl+Tab: plain Tab is target cycling, and Match takes the first binding, so sharing it left the
+        // palette unreachable.
+        [GameAction.HotbarPalette] = (Key.Tab, true),
+        [GameAction.FirstPerson] = (Key.V, false),
+        [GameAction.LockOn]      = (Key.L, false),
+        [GameAction.MoveForward] = (Key.W, false),
+        [GameAction.MoveBack]    = (Key.S, false),
+        [GameAction.MoveLeft]    = (Key.A, false),
+        [GameAction.MoveRight]   = (Key.D, false),
     };
 
     private static readonly Dictionary<GameAction, (Key key, bool ctrl)> Map = new(Defaults);
+
+    /// Default bindings that share a key and Ctrl state (only the first would ever fire). Empty is right.
+    public static List<string> DefaultClashes()
+    {
+        var seen = new Dictionary<(Key, bool), GameAction>();
+        var clashes = new List<string>();
+        foreach (var kv in Defaults)
+        {
+            if (seen.TryGetValue(kv.Value, out var other)) clashes.Add($"{other} and {kv.Key} on {(kv.Value.ctrl ? "Ctrl+" : "")}{kv.Value.key}");
+            else seen[kv.Value] = kv.Key;
+        }
+        return clashes;
+    }
 
     public static (Key key, bool ctrl) Get(GameAction a) => Map.TryGetValue(a, out var b) ? b : Defaults[a];
 
@@ -49,6 +70,13 @@ public static class KeyBindings
         foreach (var kv in Map)
             if (kv.Value.key == key && kv.Value.ctrl == ctrl) return kv.Key;
         return null;
+    }
+
+    /// Whether a held action's key is down right now (movement is held, not pressed once).
+    public static bool Held(GameAction a)
+    {
+        var (key, ctrl) = Get(a);
+        return key != Key.None && Input.IsPhysicalKeyPressed(key) && (!ctrl || Input.IsKeyPressed(Key.Ctrl));
     }
 
     public static void Set(GameAction a, Key key, bool ctrl)
@@ -76,6 +104,10 @@ public static class KeyBindings
         (GameAction.Sit, "Sit / stand"), (GameAction.Follow, "Follow target"), (GameAction.AutoRun, "Auto-run"),
         (GameAction.Walk, "Walk / run toggle"), (GameAction.EditHud, "Edit HUD layout"), (GameAction.Help, "Toggle help"),
         (GameAction.Map, "Zone map"), (GameAction.HotbarPalette, "Next hotbar palette"),
+        (GameAction.FirstPerson, "First / third person"),
+        (GameAction.LockOn, "Lock on to target"),
+        (GameAction.MoveForward, "Move forward"), (GameAction.MoveBack, "Move back"),
+        (GameAction.MoveLeft, "Move left"), (GameAction.MoveRight, "Move right"),
     };
 
     /// Human-readable label for a binding, e.g. "Ctrl+M", "Tab", "(unbound)".
@@ -106,14 +138,22 @@ public static class KeyBindings
     }
 
     // Ensure no two actions share the same non-None combo (Match would otherwise hide one of them). The
-    // earliest action in enum order keeps the combo; later duplicates are unbound.
+    // earliest action in enum order keeps the combo; a later duplicate falls back to its own default when that
+    // is free, else is unbound. A file saved with old defaults put the hotbar palette on plain Tab beside
+    // Target, and unbinding it left the palette with no key at all.
     private static void DedupeCollisions()
     {
         var used = new HashSet<(Key, bool)>();
+        var losers = new List<GameAction>();
         foreach (GameAction a in System.Enum.GetValues<GameAction>())
         {
             if (!Map.TryGetValue(a, out var b) || b.key == Key.None) continue;
-            if (!used.Add(b)) Map[a] = (Key.None, false);
+            if (!used.Add(b)) losers.Add(a);
+        }
+        foreach (var a in losers)
+        {
+            if (Defaults.TryGetValue(a, out var d) && d.key != Key.None && used.Add(d)) Map[a] = d;
+            else Map[a] = (Key.None, false);
         }
     }
 

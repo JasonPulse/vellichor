@@ -27,7 +27,7 @@ public partial class Main : Node3D
     private bool _liveDumped;
     private bool _autoMode; // headless VELLICHOR_AUTOLOGIN: timed observe + logout + quit
     private bool _livePlay; // VELLICHOR_LIVEPLAY: run the full play loop (HUD + control) during a timed live session
-    private Vellichor.Addon.AddonLoader? _addons; // loaded Windower/Ashita addons (opt-in via VELLICHOR_ADDONS)
+    private Vellichor.Addon.AddonLoader? _addons; // loaded Windower/Ashita addons (opt-in via the addons.enabled setting)
     private bool _quitting;          // window-close logout in progress
     private volatile bool _readyToQuit; // set by the background logout task when done
 
@@ -38,6 +38,37 @@ public partial class Main : Node3D
     private MeshInstance3D? _water;
     // int.MinValue = nothing loaded yet, so the first load is not treated as a zone change.
     private int _loadedZone = int.MinValue;
+    private Render.MapArt? _mapArt;   // the game's own map images, decoded on demand
+    private Texture2D? _zoneArt; private Rect2? _zoneArtWorld;
+    private int _loadedMogHouse;
+    private int _requestedMogHouse; // what the server asked for; a zone without Mog Houses overrides it
+    private int _lastDboxResult = -1;
+    private int _lastPartyCount, _lastGroupCount;
+    private long _lastJobEmotes = -1;
+    private int _lastPartyPosCount;
+    private int _lastJumpSeq;
+    private int _lastSynthResult = -1;
+    private string _lastDboxIn = "";   // the Mog House model drawn in place of _loadedZone, or 0
+
+    /// The DAT file the current zone was built from: the zone's own, or its Mog House model.
+    /// The game data, with any mod packs laid over it: install.mod_overlays lists XIPivot-style roots
+    /// (each holding ROM/, ROM2/... like the install), separated by '|', highest priority first. A file a
+    /// pack carries wins over the install's, which is how a map pack replaces the stock maps.
+    private static Vellichor.Dat.DatArchive OpenDat(string installRoot)
+    {
+        var overlays = new System.Collections.Generic.List<string>();
+        foreach (var p in (Vellichor.Controls.ClientSettings.Get("install.mod_overlays") ?? "").Split('|', System.StringSplitOptions.RemoveEmptyEntries | System.StringSplitOptions.TrimEntries))
+        {
+            string path = p.StartsWith("~/") ? System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), p[2..]) : p;
+            if (System.IO.Directory.Exists(path)) overlays.Add(path);
+            else GD.Print($"[install] mod overlay '{p}' not found, skipped");
+        }
+        if (overlays.Count > 0) GD.Print($"[install] mod overlays: {string.Join(", ", overlays)}");
+        return new Vellichor.Dat.DatArchive(installRoot, overlays.ToArray());
+    }
+
+    private int LoadedZoneFileId() => _loadedMogHouse != 0 && ZoneCatalog.MogHouseFileId(_loadedMogHouse) is > 0 and var mf
+        ? mf : ZoneCatalog.FileIdFor(_loadedZone);
     private UI.LoadingScreen? _loading;
     private UI.MapScreen? _map;
     private bool _mapDemo;
@@ -59,9 +90,14 @@ public partial class Main : Node3D
     private Render.CharacterModel? _playerCharModel;
     private string? _playerClip;
     private bool _playerModelTried;
+    private XiHeadless.Game.EntityLook _playerModelLook;   // the look the self model was built from
+    private readonly Render.TintTrack _playerTint = new();  // effect colour on our own model (EntityRenderer.PlayerTints)
+    private double _playerTintClock;
     private Label3D? _playerTag;
     private float _camYaw;
     private float _camPitch = 0.35f; // radians; positive = camera raised, looking down
+    private bool _lockOn;          // L: the camera stays behind the player, facing the target
+    private bool _firstPerson;     // V: the camera at the eyes (GameAction.FirstPerson)
     private float _camDist = 6.5f; // third-person default (was 14 — the character was a distant speck)
     private bool _orbiting;           // right-mouse held
     private float _moveSpeed = 8f;    // yalms/sec (Shift sprints)
@@ -73,12 +109,42 @@ public partial class Main : Node3D
 
     private XiHeadless.Game.WorldState? ActiveState => _bridge?.State ?? _localState;
 
+    // SIGTERM and SIGINT (a script stopping the client, Ctrl+C in a terminal) go through the same graceful
+    // logout as the window close. Left to the default they ended the process at once and the server kept
+    // the character's session, so the next login was refused until it timed out.
+    private System.Runtime.InteropServices.PosixSignalRegistration? _sigTerm, _sigInt;
+
     public override void _Ready()
     {
+        if (Render.FrameProbe.FromEnvironment() is { } probe) AddChild(probe);
+        // A blocking full (gen2) collection cost ~120 ms in a frame just after zone-in (the frame capture logs GC
+        // counts with each hitch). Sustained low latency keeps full collections in the background during play.
+        System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
+        // Physics interpolation is on for the project but only the player body and its camera opt in; nodes
+        // moved in _Process (entities, effects) would judder under it.
+        PhysicsInterpolationMode = PhysicsInterpolationModeEnum.Off;
+        System.Action<System.Runtime.InteropServices.PosixSignalContext> onSignal = ctx =>
+        {
+            ctx.Cancel = true;
+            Callable.From(() => RequestQuit($"signal {ctx.Signal}")).CallDeferred();
+        };
+        _sigTerm = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, onSignal);
+        _sigInt = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGINT, onSignal);
         // Client settings (window size/mode) load + apply first so the window is right from frame 0,
         // and remember the size whenever the user resizes so it persists between sessions.
         Vellichor.Controls.ClientSettings.Load();
+        // Read after the settings file is loaded, which a field initializer would run before.
+        if (Vellichor.Controls.ClientSettings.GetInt("misc.walk_toggle", 0) != 0) _walkMode = true;
         Vellichor.Controls.ClientSettings.ApplyWindow();
+        // What the wired settings actually did, so a live run can prove each one rather than trusting
+        // that the value was stored.
+        GD.Print($"[settings] applied: maxFps={Engine.MaxFps} vsync={DisplayServer.WindowGetVsyncMode()} "
+                 + $"walk={_walkMode} radar={Vellichor.Controls.ClientSettings.GetInt("ui.show_radar", 1)} "
+                 + $"timestamps={Vellichor.Controls.ClientSettings.GetInt("ui.timestamps", 0)} "
+                 + $"logLines={Vellichor.Controls.ClientSettings.GetInt("ui.log_lines", 200)} "
+                 + $"chatOpacity={Vellichor.Controls.ClientSettings.GetInt("ui.chat_opacity", 90)} "
+                 + $"camSpeed={Vellichor.Controls.ClientSettings.GetInt("misc.camera_speed", 50)} "
+                 + $"aa={GetViewport().ScreenSpaceAA} aniso={ProjectSettings.GetSetting("rendering/textures/default_filters/anisotropic_filtering_level")}");
         GetTree().Root.SizeChanged += Vellichor.Controls.ClientSettings.SaveWindowSize;
 
         // Debug: if VELLICHOR_SHOT is set, render a few frames, save a PNG, and quit.
@@ -126,16 +192,22 @@ public partial class Main : Node3D
         {
             env.BackgroundMode = Godot.Environment.BGMode.Color;
             env.BackgroundColor = magenta ? new Color(1f, 0f, 1f) : new Color(0.08f, 0.09f, 0.12f);
+            // Zone fog (SkyDriver) also tints the background by default, which turned the magenta hole marker
+            // fog-grey: tools/ground-holes.sh then saw no magenta and passed ground that was full of holes.
+            if (magenta) env.FogSkyAffect = 0f;
             env.AmbientLightSource = Godot.Environment.AmbientSource.Color;
             env.AmbientLightColor = new Color(0.7f, 0.72f, 0.78f);
             env.AmbientLightEnergy = 1.4f;
         }
         AddChild(new WorldEnvironment { Environment = env });
+        _env = env;
+        ApplyGraphics();
 
         // Soft even lighting (no hard shadows) so untextured terrain reads cleanly — hard
         // self-shadowing was creating big dark patches that looked like holes.
         var sun = new DirectionalLight3D { RotationDegrees = new Vector3(-55, -40, 0), ShadowEnabled = false, LightEnergy = 0.7f };
         AddChild(sun);
+        _sunLight = sun;
         var fill = new DirectionalLight3D { RotationDegrees = new Vector3(-30, 140, 0), ShadowEnabled = false, LightEnergy = 0.4f };
         AddChild(fill);
         // The server's Vana'diel clock and weather drive these; a Vana'diel day is 57.6 real minutes, so the
@@ -146,18 +218,27 @@ public partial class Main : Node3D
         AddChild(_loading);
         _map = new UI.MapScreen();
         _map.Bind(() => ActiveState, () => _playerBody);
+        _map.Opened = () =>
+        {
+            _bridge?.RequestMapMarkers();
+            if (ActiveState is { ZoneId: > 0 } mws) _bridge?.RequestPartyPositions(mws.ZoneId);
+        };
         AddChild(_map);
 
         _cam = new FlyCamera { Speed = 60f };
         AddChild(_cam);
+        ApplyGraphics();   // again now the camera exists, for the draw distance
         // Locate the FFXI install (ROM DATs): saved setting -> OS auto-detect -> repo-local dev corpus.
         // No game data is bundled; the path is resolved from the user's own retail install at runtime.
         string devCorpus = ProjectSettings.GlobalizePath("res://corpus");
         _corpusDir = Vellichor.Dat.InstallLocator.Resolve(devCorpus) ?? "";
+        Vellichor.Render.SoundEffects.InstallDir = _corpusDir;
         if (Vellichor.Dat.InstallLocator.IsValidInstall(_corpusDir))
         {
-            _dat = new Vellichor.Dat.DatArchive(_corpusDir);
+            _dat = OpenDat(_corpusDir);
             GD.Print($"[install] FFXI data: {_corpusDir}");
+            // NPC and monster names from the game's zone lists, in place before the first entity arrives.
+            XiHeadless.Game.PacketParsers.EntityNameLookup = new Vellichor.Dat.EntityNames(_dat).For;
         }
         else
         {
@@ -325,10 +406,20 @@ public partial class Main : Node3D
                     var off = System.Numerics.Matrix4x4.CreateFromYawPitchRoll(Mathf.DegToRad(rot.Y), Mathf.DegToRad(rot.X), Mathf.DegToRad(rot.Z))
                             * System.Numerics.Matrix4x4.CreateTranslation(pos.X, pos.Y, pos.Z);
                     forceOffsets[wi] = off;
-                    GD.Print($"[weap-tune] part {wi} bone={forceBones[wi]} pos=({pos.X},{pos.Y},{pos.Z}) rotDeg=({rot.X},{rot.Y},{rot.Z})");
+                    // Tuning always works in model space, the frame the sheath table is written in.
+                    var ms = new System.Collections.Generic.List<bool>(r.offsetsInModelSpace);
+                    while (ms.Count <= wi) ms.Add(false);
+                    ms[wi] = true;
+                    r = r with { offsetsInModelSpace = ms };
+                    GD.Print($"[weap-tune] part {wi} bone={forceBones[wi]} pos=({pos.X},{pos.Y},{pos.Z}) rotDeg=({rot.X},{rot.Y},{rot.Z}) model-space");
                 }
             }
-            var model = Render.CharacterModel.DecodeAssembled(System.IO.File.ReadAllBytes(r.skeleton), partBytes, null, forceBones, forceOffsets);
+            // VELLICHOR_PC_CLIPDAT="ROM/189/63.DAT;..." merges more motion DATs (paths under the install), to try
+            // a motion that is not in the race skeleton.
+            var clipDats = new System.Collections.Generic.List<byte[]>();
+            foreach (var cp in (System.Environment.GetEnvironmentVariable("VELLICHOR_PC_CLIPDAT") ?? "").Split(';', System.StringSplitOptions.RemoveEmptyEntries))
+                try { clipDats.Add(System.IO.File.ReadAllBytes(System.IO.Path.Combine(_corpusDir, cp.Trim()))); } catch (System.Exception e) { GD.Print($"[pc] clip DAT {cp}: {e.Message}"); }
+            var model = Render.CharacterModel.DecodeAssembled(System.IO.File.ReadAllBytes(r.skeleton), partBytes, clipDats.Count > 0 ? clipDats : null, forceBones, forceOffsets, r.offsetsInModelSpace, r.groups);
             if (model is null) { GD.Print("[pc] assembly failed"); return; }
             if (System.Environment.GetEnvironmentVariable("VELLICHOR_MESHDIAG") is not null)
                 GD.Print("[meshdiag]" + Vellichor.Dat.ModelDecoder.MeshDiag);
@@ -399,8 +490,18 @@ public partial class Main : Node3D
             var eff = Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes(path));
             GD.Print($"[effect] {fxEnv}: {eff.Diag}");
             float efScale = float.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_EFFECT_SCALE"), out var es) ? es : 1f;
-            var fxNode = Render.EffectPlayer.Build(eff, efScale);
-            AddChild(fxNode);
+            GD.Print($"[effect] timeline: {string.Join(", ", eff.Timeline.ConvertAll(t => $"{t.Generator}@{t.Start:0.##}s+{t.Duration:0.##}s"))}");
+            // VELLICHOR_EFFECT_ONCE=1 plays it the way a landed spell does (EffectPlayer.PlayOnce, on its
+            // timeline), again every four seconds; otherwise every generator loops.
+            if (System.Environment.GetEnvironmentVariable("VELLICHOR_EFFECT_ONCE") == "1")
+            {
+                void Replay() { if (Render.EffectPlayer.PlayOnce(eff, scale: efScale) is { } once) AddChild(once); }
+                Replay();
+                var timer = new Timer { WaitTime = 4.0, Autostart = true };
+                timer.Timeout += Replay;
+                AddChild(timer);
+            }
+            else AddChild(Render.EffectPlayer.Build(eff, efScale));
             _cam.Active = false;
             _cam.Position = new Vector3(0, 1.2f, 4.5f);
             _cam.LookAt(new Vector3(0, 0.8f, 0), Vector3.Up);
@@ -494,6 +595,10 @@ public partial class Main : Node3D
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_LUARACE") == "1") LuaRaceSelfTest();
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_LINKTEST") == "1") LinkSelfTest();
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_DMSGTEST") == "1") DMsgSelfTest();
+        if (System.Environment.GetEnvironmentVariable("VELLICHOR_DMSGDUMP") is { Length: > 0 } dd) DMsgDump(dd);
+        if (int.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_RAWDUMP"), out var rawId)) RawRecordDump(rawId);
+        if (System.Environment.GetEnvironmentVariable("VELLICHOR_MODELPROBE") is { Length: > 0 } mp) ModelProbe(mp);
+        if (System.Environment.GetEnvironmentVariable("VELLICHOR_PATHIDS") is { Length: > 0 } pids) PathIds(pids);
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_DMSGMAP") is { Length: > 0 } dmm) DMsgZoneMap(dmm);
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_DIALOGTEST") == "1") ZoneDialogSelfTest();
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_EVTFIELDS") == "1") EventFieldSelfTest();
@@ -544,7 +649,25 @@ public partial class Main : Node3D
             _entityRenderer = new EntityRenderer();
             AttachModels(_entityRenderer);
             AddChild(_entityRenderer);
-            LoadZoneById(forceZoneSet ? forceZone : ZoneCatalog.DefaultZoneId);
+            // Diagnosis: VELLICHOR_MOGHOUSE=<map number, decimal or 0x hex> draws that Mog House model instead.
+            string? mhEnv = System.Environment.GetEnvironmentVariable("VELLICHOR_MOGHOUSE");
+            int mh = mhEnv is null ? 0 : mhEnv.StartsWith("0x") ? System.Convert.ToInt32(mhEnv[2..], 16) : int.TryParse(mhEnv, out var mhd) ? mhd : 0;
+            LoadZoneById(forceZoneSet ? forceZone : ZoneCatalog.DefaultZoneId, mh);
+            // Offline check of a port ship: VELLICHOR_SHIP="<ship number>:<animation>:<seconds in>:<x,y,z>" flies it
+            // from that point of the server's phase, the entity standing at x,y,z (its berth; Port Bastok's arrival:
+            // "0:18:15:-36.458,6.365,-77.322").
+            if (System.Environment.GetEnvironmentVariable("VELLICHOR_SHIP") is { } shipEnv && shipEnv.Split(':') is [var sid, var san, var ssec, var sat]
+                && uint.TryParse(sid, out var shipId) && byte.TryParse(san, out var shipAnim) && double.TryParse(ssec, out var shipSec)
+                && sat.Split(',') is [var sx, var sy, var sz] && float.TryParse(sx, out var shipX) && float.TryParse(sy, out var shipY) && float.TryParse(sz, out var shipZ))
+            {
+                _entityModels ??= new EntityModelCache(_dat, _corpusDir, ProjectSettings.GlobalizePath("res://data/models"));
+                if (_entityModels.ShipPath(shipId) is { } shipPath && Render.ShipDriver.Load(System.IO.File.ReadAllBytes(shipPath)) is { } ship)
+                {
+                    AddChild(ship);
+                    GD.Print($"[ship] VELLICHOR_SHIP {shipId} ({shipPath}): {(ship.Run(shipAnim, shipSec, new Vector3(shipX, shipY, shipZ)) ? "flying" : "no legs")}");
+                }
+                else GD.Print($"[ship] VELLICHOR_SHIP {shipId}: no ship DAT or hull");
+            }
         }
         else
         {
@@ -593,9 +716,12 @@ public partial class Main : Node3D
                 // MyId matches the self entity below. Left at 0 it collided with the demo combat events,
                 // which carry actor 0 too, so the player read every demo damage number as its own swing and
                 // held an attack clip that blocked locomotion (the walk check saw 'at00' on its first leg).
-                _localState = new XiHeadless.Game.WorldState { MyId = 38, MyName = "Zenku", X = fx, Y = fy, Z = fz, ZoneId = (ushort)(_loadedZone > 0 ? _loadedZone : 0) };
+                _localState = new XiHeadless.Game.WorldState { MyId = 38, MyName = "Zenku", X = fx, Y = fy, Z = fz, ZoneId = (ushort)(_loadedZone > 0 ? _loadedZone : 0), MogHouseModel = (ushort)_loadedMogHouse };
                 _localState.Entities[38] = new XiHeadless.Game.Entity
-                { Id = 38, Index = 0x400, Name = "Zenku", X = fx, Y = fy, Z = fz, Allegiance = 1, TypeKnown = true };
+                { Id = 38, Index = 0x400, Name = "Zenku", X = fx, Y = fy, Z = fz, Allegiance = 1, TypeKnown = true, IsPc = true };
+                // VELLICHOR_CAM_YAW (degrees) turns the offline camera, to look at a place from another side.
+                if (float.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_CAM_YAW"), out var camYawDeg)) _camYaw = Mathf.DegToRad(camYawDeg);
+                _firstPerson = System.Environment.GetEnvironmentVariable("VELLICHOR_FIRSTPERSON") == "1";
                 // Sample stats + chat so the HUD is self-verifiable offline (screenshot).
                 _localState.MaxHp = 1109; _localState.Hp = 940; _localState.MaxMp = 10; _localState.Mp = 10;
                 // Hpp is the percentage the server sends separately; leaving it 0 made the offline demo
@@ -629,10 +755,10 @@ public partial class Main : Node3D
                     _localState.KnownSpellBits[sid >> 3] |= (byte)(1 << (sid & 7));
                 string? demoMenu = System.Environment.GetEnvironmentVariable("VELLICHOR_MENU");
                 if (demoMenu is not null) Callable.From(() => OpenDemoMenu(demoMenu)).CallDeferred();
-                _localState.AddChat(6, "Oston", "Hello there, adventurer!", 0);
-                _localState.AddChat(1, "Vaughnn", "{Seeking party} Tahrongi Canyon, need healer!", 0);
-                _localState.AddChat(4, "Lola", "on my way to camp", 0);
-                _localState.AddChat(3, "Zeke", "you around later?", 0);
+                _localState.AddChat(XiHeadless.Game.ChatModes.Npc, "Oston", "Hello there, adventurer!", 0);
+                _localState.AddChat(XiHeadless.Game.ChatModes.Shout, "Vaughnn", "{Seeking party} Tahrongi Canyon, need healer!", 0);
+                _localState.AddChat(XiHeadless.Game.ChatModes.Party, "Lola", "on my way to camp", 0);
+                _localState.AddChat(XiHeadless.Game.ChatModes.Tell, "Zeke", "you around later?", 0);
                 _localState.AddChat(0, "", "Obtained 320 gil.", 0);
                 // demo entities near the player (entity frame: X=self.X, vertical=self.Z(fz), horizZ=self.Y(fy)),
                 // each given a REAL look so the resolver/model pipeline renders actual FFXI models in-world:
@@ -640,7 +766,7 @@ public partial class Main : Node3D
                 var looks = new XiHeadless.Game.EntityLook[]
                 {
                     new() { Known = true, Type = 1, Race = 1, Face = 1 }, // Hume male
-                    new() { Known = true, Type = 0, ModelId = 236 },      // creature (52795+236 = ROM9/2/8)
+                    new() { Known = true, Type = 0, ModelId = 236 },      // creature (file 1300 + 236, EntityModelCache.ModelFileId)
                     new() { Known = true, Type = 1, Race = 4, Face = 1 }, // Elvaan female
                     new() { Known = true, Type = 1, Race = 8, Face = 1 }, // Galka
                     new() { Known = true, Type = 1, Race = 7, Face = 1 }, // Mithra
@@ -655,7 +781,8 @@ public partial class Main : Node3D
                     // to compensate for the self parser storing those two the other way round, which is no
                     // longer true and left the demo crowd floating off the ground.
                     { Id = (uint)(200 + k), Name = names[k], X = fx + (k - 2) * 2.2f, Y = fy, Z = fz + 5,
-                      Allegiance = (byte)(k % 4), TypeKnown = true, Look = looks[k], Hpp = hps[k] };
+                      Allegiance = (byte)(k % 4), TypeKnown = true, Look = looks[k], Hpp = hps[k],
+                      IsPc = looks[k].Type == 1 };   // the race models stand in for players
                 // Demo floating combat text (damage/heal/miss) so the feedback pipeline is self-verifiable offline.
                 _localState.AddCombatFx(200, 128, 0, 0);   // damage on the Hume
                 _localState.AddCombatFx(201, 512, 0, 0);   // big damage on the creature
@@ -707,7 +834,7 @@ public partial class Main : Node3D
                     _localState.Currencies[cn] = cv;
                 _localState.LinkshellMessage[0] = "Dynamis Thursday 8pm, sky Sunday. Sign up in the forum.";
                 _localState.LinkshellName[0] = "Nightfall";
-                _localState.EquippedLinkshellNum = 1; _localState.EquippedLinkshellSlot = 9;
+                _localState.LinkshellWorn[0] = (0, 9);
                 // A couple of parcels so the mailbox can be captured without a live delivery box.
                 _localState.DboxIn[0] = (4096, 3, "Vaughnn", 0x07);
                 _localState.DboxIn[2] = (4181, 1, "Lola", 0x07);
@@ -925,16 +1052,52 @@ public partial class Main : Node3D
     private void ControlAndFollow(XiHeadless.Game.WorldState ws, double delta)
     {
         EnsurePlayerBody(ws); // create + spawn on the ground the first time
+        ApplyServerArrival(ws); // a zone-in or warp moved us: put the body there before it's published back
         UpdatePlayerModel(ws); // swap the placeholder capsule for the real self character when MyLook resolves
         PlayerCombatMotion(ws); // our own swings/casts, the counterpart to the entity renderer doing everyone else
+        EngagedFacing(ws);      // engaged and still: face the target so swings land
         DeathWatch(ws);         // KO opens the death menu, revive takes it away
+        FishTick(ws);
+        // Our own emote plays its motion on the player model (everyone else's is EntityRenderer's).
+        if (ws.EmoteSerial != _ownEmoteSeen)
+        {
+            _ownEmoteSeen = ws.EmoteSerial;
+            if (ws.LastEmote.caster == ws.MyId) GD.Print($"[emote] server echoed emote {ws.LastEmote.emote} param 0x{ws.LastEmoteParam:X}");
+            if (ws.LastEmote.caster == ws.MyId && Vellichor.UI.Menus.GameData.EmoteClipFor(ws.LastEmote.emote, ws.LastEmoteParam) is { } eclip)
+            {
+                PlayerAction(eclip);
+                GD.Print($"[emote] playing '{eclip}' (clip '{_playerClip ?? "-"}')");
+            }
+        }
+        // A synthesis (0x030, ours or anyone's nearby) bursts in the crystal's element colour at the crafter.
+        if (ws.SynthSerial != _synthSeen)
+        {
+            _synthSeen = ws.SynthSerial;
+            Vector3? at = ws.SynthEntity == ws.MyId ? _playerBody?.GlobalPosition : _entityRenderer.PositionOf(ws.SynthEntity);
+            int el = Render.EffectFx.SynthElement(ws.SynthEffect);
+            // The crystal's own effect: ROM/16/56 to 16/63 are water to dark, the same order as the effect
+            // numbers 0x10 to 0x17 (AltanaView's Item effect list); the coloured burst stays as the fallback.
+            var crystal = ws.SynthEffect is >= 0x10 and <= 0x17 ? EffectDat($"ROM/16/{56 + ws.SynthEffect - 0x10}.DAT", $"synth effect 0x{ws.SynthEffect:X2}") : null;
+            if (at is { } sp)
+            {
+                if (crystal is not null && Render.EffectPlayer.PlayOnce(crystal) is { } cfx) { AddChild(cfx); cfx.GlobalPosition = sp; }
+                else Render.EffectFx.Burst(this, sp + new Vector3(0, 1.0f, 0), Render.EffectFx.ElementColor(el), 1.2f);
+            }
+            GD.Print($"[synth] 0x{ws.SynthEntity:X} element {el} at {(at is null ? "-" : at.Value.ToString())}");
+        }
         ReconnectWatch();       // UDP link drops are silence, not errors
+        IgnoreRequestsTick(ws); // Ignore invites / trades
+        RegionInfoTick(ws);     // Region Info once the conquest standings land
+        EnvironmentAnimationTick();
+        ZoneLineTick(ws);       // walking into a zone line asks the server to move us
 
         // Suppress movement/camera input while a menu is open or chat is focused.
-        bool blockInput = (_menus?.AnyOpen == true) || (_hud is not null && _hud.ChatFocused);
+        bool blockInput = (_menus?.AnyOpen == true) || (_hud is not null && _hud.ChatFocused) || _cutsceneCamera;
 
         // Camera-relative move basis on the XZ plane.
-        float turn = 1.8f * (float)delta;
+        // misc.camera_speed is a percentage around 50, so 50 keeps the speed this used to turn at.
+        float turn = 1.8f * (float)delta * (Vellichor.Controls.ClientSettings.GetInt("misc.camera_speed", 50) / 50f);
+        if (Vellichor.Controls.ClientSettings.GetInt("misc.camera_invert_x", 0) != 0) turn = -turn;
         if (!blockInput && Input.IsKeyPressed(Key.Left)) _camYaw += turn;
         if (!blockInput && Input.IsKeyPressed(Key.Right)) _camYaw -= turn;
         // Keyboard zoom (PageUp/= in, PageDown out; wheel also works). `-` is reserved for the menu.
@@ -952,53 +1115,92 @@ public partial class Main : Node3D
         // connecting) can never relocate the character; only actual movement writes a new position.
         var mv = Vector3.Zero;
         bool typing = _hud is not null && _hud.ChatFocused; // don't walk while typing in chat
-        bool manualMove = Input.IsPhysicalKeyPressed(Key.W) || Input.IsPhysicalKeyPressed(Key.S)
-                       || Input.IsPhysicalKeyPressed(Key.A) || Input.IsPhysicalKeyPressed(Key.D);
+        bool manualMove = Controls.KeyBindings.Held(Controls.GameAction.MoveForward) || Controls.KeyBindings.Held(Controls.GameAction.MoveBack)
+                       || Controls.KeyBindings.Held(Controls.GameAction.MoveLeft) || Controls.KeyBindings.Held(Controls.GameAction.MoveRight);
         if (_followId != 0)
         {
-            // Follow: track the followed entity each tick, stopping within ~3.5y. Manual input, a blocked
+            // Follow: track the followed entity each tick, stopping at melee reach. Manual input, a blocked
             // input state, or the target leaving cancels it. Keeps following when it moves away again.
             if (manualMove || blockInput || !ws.Entities.TryGetValue(_followId, out var fe)) _followId = 0;
             else
             {
                 var fpos = new Vector3(-fe.X, EntityRenderer.YSign * fe.Y, fe.Z);
                 var d = (fpos - body.Position) with { Y = 0 };
-                if (d.Length() > 3.5f) mv = d.Normalized();
+                if (d.Length() > MeleeReach) mv = d.Normalized();
             }
         }
         else if (_navTarget is { } nt)
         {
-            // Auto-approach: walk straight toward the nav target (used by auto-engage to close to melee).
-            // Any manual key cancels it. Arrived within ~3.5y (XZ) clears it.
-            var d = (nt - body.Position) with { Y = 0 };
-            // 2.2y, not 3.5y. The approach exists to walk into melee, and the server's melee check is
-            // tighter than 3.5: stopping there left auto-engage hovering just outside range, never
-            // triggering, and an engage sent from 4y landed no attacks at all.
-            if (d.Length() < 2.2f || manualMove) _navTarget = null;
-            else mv = d.Normalized();
+            // Auto-approach (auto-engage closing to melee, the zone-line walk test): follow the zone's
+            // navmesh path when there is one, so a slope or a building between us and the goal is walked
+            // round instead of pushed against; straight at it otherwise. Any manual key cancels it.
+            var goal = (nt - body.Position) with { Y = 0 };
+            if (goal.Length() < _navStop || manualMove) { _navTarget = null; _navPath = null; }
+            else
+            {
+                var step = (NextWaypoint(ws, body.Position, nt) - body.Position) with { Y = 0 };
+                mv = step.LengthSquared() > 1e-6f ? step.Normalized() : goal.Normalized();
+                if (_navLog && Time.GetTicksMsec() > _navStepLogMs)
+                {
+                    _navStepLogMs = Time.GetTicksMsec() + 1000;
+                    GD.Print($"[nav] step at {body.Position} toward {nt}: mv {mv} blockInput={blockInput}");
+                }
+            }
         }
         else if (!typing && !blockInput)
         {
             if (_walkTest && _walkTestForce != Vector3.Zero) mv += _walkTestForce;
-            else if (Input.IsPhysicalKeyPressed(Key.W) || _autoWalk || _autoRun) mv += fwd;
-            if (Input.IsPhysicalKeyPressed(Key.S)) { mv -= fwd; _autoRun = false; } // back cancels auto-run
-            if (Input.IsPhysicalKeyPressed(Key.D)) mv += right;
-            if (Input.IsPhysicalKeyPressed(Key.A)) mv -= right;
+            else if (Controls.KeyBindings.Held(Controls.GameAction.MoveForward) || _autoWalk || _autoRun) mv += fwd;
+            if (Controls.KeyBindings.Held(Controls.GameAction.MoveBack)) { mv -= fwd; _autoRun = false; } // back cancels auto-run
+            if (Controls.KeyBindings.Held(Controls.GameAction.MoveRight)) mv += right;
+            if (Controls.KeyBindings.Held(Controls.GameAction.MoveLeft)) mv -= right;
         }
+        // The server can hold us in place (0x037 FreezeFlag, e.g. while a chest opens); retail does not move then.
+        if (ws.Frozen) mv = Vector3.Zero;
         bool moving = mv != Vector3.Zero;
         ws.Moving = moving;
         if (moving)
         {
             mv = mv.Normalized();
             if (_walkTest) _walkTestTravel = mv;
-            float speed = _moveSpeed * (Input.IsKeyPressed(Key.Shift) ? 3f : 1f) * (_walkMode ? 0.45f : 1f);
+            // The server's own speed for us (0x037, an eighth of a yalm a second per point; this server's
+            // BASE_SPEED is 50), the fixed default until it has said. Mounted, the packet carries half the
+            // mount speed (battleentity.cpp: MOUNT_SPEED / 2, so 40 for 80) and the client doubles it back.
+            float baseSpeed = ws.MySpeed > 0 ? ws.MySpeed / 8f * (IsMounted(ws) ? 2f : 1f) : _moveSpeed;
+            float speed = baseSpeed * (Input.IsKeyPressed(Key.Shift) ? 3f : 1f) * (_walkMode ? 0.45f : 1f);
             // Horizontal travel goes through MoveAndSlide so the zone's collider actually stops us and we
             // slide along walls instead of passing through them. Height still comes from the downward ray,
             // which follows terrain better than gravity does on FFXI's stepped ground.
             body.Velocity = new Vector3(mv.X, 0, mv.Z) * speed;
+            // Stairs. The capsule's rounded bottom rides over a lip a few tenths high, but an FFXI stair riser
+            // is about half a yalm and stopped it dead at the bottom of every flight, manual walking included.
+            // Look at the ground a step ahead: if it is higher than our feet by no more than a step, lift onto
+            // it first, so the move below passes over the riser instead of into it. A wall's top is far more
+            // than a step up and is left alone.
+            float preLiftY = body.Position.Y;
+            {
+                var here = body.Position;
+                var ahead = here + new Vector3(mv.X, 0, mv.Z) * (speed * (float)delta + 0.4f);
+                if (GroundYAt(ahead.X, ahead.Z, here.Y + StepUp, out var gAhead)
+                    && gAhead - here.Y > 0.05f && gAhead - here.Y <= StepUp)
+                    body.Position = here with { Y = gAhead + 0.05f };
+            }
+            var before = body.Position;
             body.MoveAndSlide();
+            // The lift was for a step the move did not take (a wall stopped it): put the feet back, or the next
+            // ground check sees a half-yalm drop and falls every frame against the wall.
+            if (before.Y > preLiftY && new Vector2(body.Position.X - before.X, body.Position.Z - before.Z).Length() < speed * (float)delta * 0.2f)
+                body.Position = body.Position with { Y = preLiftY };
+            // VELLICHOR_NAVLOG: a move that got almost nowhere names what stopped it (once a second).
+            if (_navLog && body.GetSlideCollisionCount() > 0
+                && (body.Position - before).Length() < speed * (float)delta * 0.2f && Time.GetTicksMsec() > _stuckLogMs)
+            {
+                _stuckLogMs = Time.GetTicksMsec() + 1000;
+                var n = body.GetSlideCollision(0).GetNormal();
+                GD.Print($"[nav] blocked: surface {Mathf.RadToDeg(n.AngleTo(Vector3.Up)):0}° from flat (floor max {Mathf.RadToDeg(body.FloorMaxAngle):0}°)");
+            }
+            FollowGround(body, (float)delta, preLiftY);
             var cur = body.Position;
-            if (GroundYAt(cur.X, cur.Z, cur.Y, out var gy)) { cur.Y = gy + 0.05f; body.Position = cur; }
             // Heading goes through the server's own worldAngle() formula. A plain atan2 lands about 30
             // degrees off, which is inside the tolerance for walking around but fails the melee facing
             // check the moment you try to hit something.
@@ -1008,6 +1210,7 @@ public partial class Main : Node3D
             // (tune EntityRenderer.HeadingOffset once and it fixes all facing).
             body.Rotation = new Vector3(0, EntityRenderer.HeadingToYaw(ws.Rotation), 0);
         }
+        else if (_fallSpeed > 0) FollowGround(body, (float)delta);   // a fall carries on after the keys are let go
         // Push the body's position into the OUTBOUND fields every frame, standing still included. This used
         // to run only while moving, which quietly corrupted the character's saved position: ZoneIn leaves
         // ws.Y holding the horizontal z and ws.Z holding the vertical, BuildPos puts ws.Y in the field the
@@ -1017,9 +1220,23 @@ public partial class Main : Node3D
         // its z on consecutive logins that way and ended up at 3629, far under the zone with no floor.
         GodotToSelf(body.Position, ws);
         if (_playerTag is not null && _playerTag.Text != ws.MyName) _playerTag.Text = ws.MyName;
+        // ui.name_display covers our own nameplate too; the entity renderer handles everyone else's.
+        if (_playerTag is not null)
+            _playerTag.Visible = Render.EntityRenderer.NameShown("self");
 
         // Follow camera: orbit (yaw/pitch) behind the character at _camDist, looking at the torso.
         var p = body.GlobalPosition;
+        // Lock-on: the camera swings behind the player toward the target, and the player faces it while
+        // standing. It lets go when the target does.
+        if (_lockOn)
+        {
+            if (ws.CurrentTargetId != 0 && ws.Entities.TryGetValue(ws.CurrentTargetId, out var lt))
+            {
+                _camYaw = Mathf.Atan2(-lt.X - p.X, lt.Z - p.Z);
+                if (!ws.Moving) FaceTarget(ws, lt.Id);
+            }
+            else { _lockOn = false; GD.Print("[camera] lock-on released (no target)"); }
+        }
         var focus = p + new Vector3(0, 1.2f, 0);
         float cp = Mathf.Cos(_camPitch);
         var back = new Vector3(-Mathf.Sin(_camYaw) * cp, Mathf.Sin(_camPitch), -Mathf.Cos(_camYaw) * cp);
@@ -1027,11 +1244,24 @@ public partial class Main : Node3D
         // distance it ends up inside a wall or under the terrain, and all you see is the inside of the
         // world with the avatar hidden somewhere behind it.
         float dist = _camDist;
+        // Where to start looking down for the surface under the camera. Normally the camera itself; when a
+        // gentle slope above the feet is in the way, just above that slope, because from the camera's own
+        // height (already inside the hill) the search found ground beneath the hill and left the camera
+        // inside it, so the frame was all rock (Windurst Woods, 2026-10-09).
+        float? probeFromY = null;
         if (GetWorld3D()?.DirectSpaceState is { } cs)
         {
             var q = PhysicsRayQueryParameters3D.Create(focus, focus + back * _camDist);
             q.Exclude = new Godot.Collections.Array<Rid> { body.GetRid() };   // never collide with ourselves
             var hit = cs.IntersectRay(q);
+            // Faces the collision data marks camera-transparent (the MZB block flag with the wall bit) never stop
+            // the camera: look past them, a few at most.
+            for (int pass = 0; pass < 4 && hit.Count > 0 && hit.ContainsKey("position")
+                 && CollisionMaterialAt(hit) is int cm && cm >= 0 && (cm & Vellichor.Dat.MeshData.CameraTransparentBit) != 0; pass++)
+            {
+                q.From = (Vector3)hit["position"] + back * 0.01f;
+                hit = cs.IntersectRay(q);
+            }
             // Only WALLS pull the camera in. The ground behind and below you is hit constantly on any slope,
             // and treating that as an obstruction yanked the camera onto the character's back (measured at
             // 1.17 of 6.5 in Tahrongi Canyon) so all you could see was a tunnel. A near-horizontal surface
@@ -1046,12 +1276,26 @@ public partial class Main : Node3D
                 bool steep = hn.Y < 0.7f;
                 bool aboveFeet = hp.Y > focus.Y - 0.6f;
                 if (steep && aboveFeet) dist = Mathf.Max(1.5f, focus.DistanceTo(hp) - 0.25f);
+                else if (aboveFeet) probeFromY = hp.Y + 4f;
             }
         }
+        if (_firstPerson)
+        {
+            // First person: the eyes at the race's height, looking where the orbit points, the body hidden.
+            float eye = ActiveState?.MyLook.Race switch { 5 or 6 => 0.85f, 8 => 1.9f, _ => 1.55f };
+            var eyePos = p + new Vector3(0, eye, 0);
+            if (_playerModel is not null) _playerModel.Visible = false;
+            if (_playerCapsule is not null) _playerCapsule.Visible = false;
+            _cam!.Position = eyePos;
+            _cam.LookAt(eyePos - back, Vector3.Up);
+            return;
+        }
+        if (_playerModel is not null && !_playerModel.Visible) _playerModel.Visible = true;
+        else if (_playerModel is null && _playerCapsule is { Visible: false }) _playerCapsule.Visible = true;
         var camPos = focus + back * dist;
         // Never let the camera sink below the floor under it, which is what put us inside the terrain
         // looking at its underside.
-        if (GroundYAt(camPos.X, camPos.Z, camPos.Y, out var camGround) && camPos.Y < camGround + 0.25f)
+        if (GroundYAt(camPos.X, camPos.Z, Mathf.Max(camPos.Y, probeFromY ?? camPos.Y), out var camGround) && camPos.Y < camGround + 0.25f)
             camPos.Y = camGround + 0.25f;
         _cam!.Position = camPos;
         _cam.LookAt(focus, Vector3.Up);
@@ -1059,18 +1303,418 @@ public partial class Main : Node3D
 
     /// Creates the player CharacterBody3D once, spawned on the ground at the server position, and
     /// switches the camera off free-fly. Logs a spawn sanity line (server pos vs ground hit).
+    // ---- zone lines ------------------------------------------------------------------------------------
+    // Retail fires 0x05E when the player walks into a zone line. We have each line's trigger point
+    // (ZoneGraph, generated from the server's zonelines.sql) but not its rectangle, and that trigger is
+    // where you LAND when arriving from the other side. So: fire within a radius, disarm any line you are
+    // already standing in when a zone loads, and arm it only once you have walked clear. Without that
+    // arming step, every arrival would immediately send you back.
+    private const float ZoneLineRadius = 6f;      // horizontal yalms around the trigger point
+    private const float ZoneLineArmRadius = 9f;   // must get this far away before a disarmed line re-arms
+    private const float ZoneLineFloor = 8f;       // vertical tolerance, so a line on another floor doesn't fire
+    private ushort _zoneLineZone = ushort.MaxValue;
+    private readonly System.Collections.Generic.HashSet<uint> _zoneLineDisarmed = new();
+    private uint _zoneLinePending;                 // rect we are currently asking to cross
+    private int _zoneLineAttempts;
+    private ulong _zoneLineNextMs;
+    private ushort _zoneLineWalkZone = ushort.MaxValue;   // VELLICHOR_WALKTOLINE: only walk in the starting zone
+    private ulong _zoneLineDbgMs;
+
+    // Verification hook (VELLICHOR_TYPE="line|line|..."): once in world, feed each line to the same handler
+    // the chat box submits to, one every 4 seconds, and log every line that reaches the chat log with its
+    // control bytes shown. This is how a live run proves an addon's text hooks act on real traffic.
+    private string[]? _typeLines;
+    private int _typeNext;
+    private ulong _typeAtMs;
+    private long _typeSeenSeq;
+    private bool _sortTested, _saveSetDone, _seacomArmed, _trackStarted;
+
+    // Verification hook (VELLICHOR_SHOT_EVERY=<seconds>): save a frame every N seconds of a live session as
+    // /tmp/vel-live-<milliseconds>.png, to see an animation or a fight mid-way instead of only at logout.
+    private ulong _nextShotMs;
+    private void PeriodicShotTick()
+    {
+        if (!double.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_SHOT_EVERY"), out var every) || every <= 0) return;
+        ulong now = Time.GetTicksMsec();
+        if (_nextShotMs == 0) { _nextShotMs = now + (ulong)(every * 1000); return; }
+        if (now < _nextShotMs) return;
+        _nextShotMs = now + (ulong)(every * 1000);
+        string path = $"/tmp/vel-live-{now:D8}.png";   // milliseconds, so a strip under a second apart keeps every frame
+        GetViewport().GetTexture().GetImage().SavePng(path);
+        GD.Print($"[shot] {path}");
+    }
+
+    private void TypedLineTestTick(XiHeadless.Game.WorldState ws)
+    {
+        _typeLines ??= (System.Environment.GetEnvironmentVariable("VELLICHOR_TYPE") ?? "")
+            .Split('|', System.StringSplitOptions.RemoveEmptyEntries);
+        if (!ws.InZone) return;
+        // Every hook below counts from here: 8s after zone-in, so the zone settles and addons load first.
+        if (_typeAtMs == 0) _typeAtMs = Time.GetTicksMsec() + 8000;
+        // VELLICHOR_SORTBAG=<container>: sort that bag once, 12s in, through the same call the Items menu uses.
+        if (!_sortTested && Time.GetTicksMsec() > _typeAtMs + 4000 && _typeAtMs != 0
+            && byte.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_SORTBAG"), out var sortBag))
+        {
+            _sortTested = true;
+            _bridge?.SortContainer(sortBag);
+            GD.Print($"[sort] sorted container {sortBag}");
+        }
+        // VELLICHOR_SAVESET=<n>: save the current outfit to gear set n once, before the typed lines run, the
+        // same call the Gear Sets menu makes.
+        if (!_saveSetDone && Time.GetTicksMsec() >= _typeAtMs && ws.InventoryReady && ws.Inventory.Count > 0
+            && int.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_SAVESET"), out var saveSet))
+        {
+            _saveSetDone = true;
+            SaveGearSetCmd(saveSet);
+            GD.Print($"[gearset] saved set {saveSet}");
+        }
+        // VELLICHOR_SEACOM=<type>: arm the search-comment capture the Edit Comment menu arms, so the next typed
+        // line becomes the comment.
+        if (!_seacomArmed && uint.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_SEACOM"), out var seaType))
+        {
+            _seacomArmed = true;
+            uint me = ws.MyId;
+            _captureLine = text =>
+            {
+                _bridge?.SetSearchComment(text, seaType);
+                GD.Print($"[seacom] set '{text}' type 0x{seaType:X}");
+                // Read it back through the search server the way another player's client would.
+                System.Threading.Tasks.Task.Run(async () =>
+                {
+                    await System.Threading.Tasks.Task.Delay(5000);
+                    try { GD.Print($"[seacom] search server has: '{new Vellichor.Net.SearchClient(SearchHost).SearchComment(me)}'"); }
+                    catch (System.Exception e) { GD.Print($"[seacom] read back failed: {e.Message}"); }
+                });
+            };
+        }
+        // VELLICHOR_TRACK=1: once Wide Scan results are in, track the nearest one, as picking it in the menu does.
+        if (!_trackStarted && System.Environment.GetEnvironmentVariable("VELLICHOR_TRACK") == "1" && ws.WideScan.Count > 0)
+        {
+            _trackStarted = true;
+            XiHeadless.Game.WorldState.WideScanMob[] scan;
+            try { scan = System.Linq.Enumerable.ToArray(ws.WideScan.Values); } catch { scan = System.Array.Empty<XiHeadless.Game.WorldState.WideScanMob>(); }
+            if (scan.Length > 0)
+            {
+                var near = System.Linq.Enumerable.MinBy(scan, m => m.Dx * m.Dx + m.Dz * m.Dz);
+                _bridge?.TrackStart(near.Index);
+                GD.Print($"[track] tracking '{near.Name}' index {near.Index}");
+            }
+        }
+        // The typed lines wait for that save, or a line that takes gear off would be saved into the set.
+        if (!_saveSetDone && System.Environment.GetEnvironmentVariable("VELLICHOR_SAVESET") is { Length: > 0 }) return;
+        if (_typeLines.Length == 0) return;
+        ulong now = Time.GetTicksMsec();
+        if (_typeNext < _typeLines.Length && now >= _typeAtMs)
+        {
+            GD.Print($"[type] {_typeLines[_typeNext]}");
+            string tl = _typeLines[_typeNext++];
+            // Three test-only forms drive the menus the way a player does: "@menu <name>" opens one by the
+            // VELLICHOR_MENU name, "@pick <label>" confirms the first enabled row of the top menu starting
+            // with that text, and "@rows" prints what the open menu is showing.
+            if (tl == "@rows") GD.Print($"[rows] {_menus?.Top?.RowsForDiag() ?? "(no menu open)"}");
+            else if (tl == "@wheel") Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.WheelUp, Pressed = true });
+            else if (tl == "@cam") GD.Print($"[cam] yaw {_camYaw:0.000} pitch {_camPitch:0.000} dist {_camDist:0.0}");
+            else if (tl == "@clip") GD.Print($"[clip] player '{_playerClip ?? "-"}' status {ws.ServerStatus}");
+            else if (tl == "@ents")
+            {
+                // Every entity the client knows, so a "nothing named X" can be told apart from a spawn
+                // packet the client never got.
+                var el = new System.Collections.Generic.List<string>();
+                try
+                {
+                    foreach (var e in System.Linq.Enumerable.ToArray(ws.Entities.Values))
+                        el.Add($"0x{e.Id:X}#{e.Index} alg={e.Allegiance} mob={e.IsMob} known={e.TypeKnown} hp={e.Hpp} '{e.Name}' d={new Vector3(e.X - ws.X, e.Y - ws.Y, e.Z - ws.Z).Length():0}");
+                }
+                catch { }
+                GD.Print($"[ents] {el.Count}: {string.Join(" | ", el)}");
+            }
+            else if (tl.StartsWith("@menu ")) MenuPanelFor(tl[6..].Trim());
+            else if (tl == "@talk" && TargetedNpc(ws) is { } talkTo) TalkToNpc(ws, talkTo);
+            else if (tl == "@enter") { if (!AdvanceEventVm(ws)) GD.Print("[event] no line waiting"); }
+            else if (tl.StartsWith("@macro ")) RunMacroLines(tl[7..].Split(';'), 0);   // lines of one macro
+            else if (tl.StartsWith("@pick "))
+            {
+                string want = tl[6..].Trim();
+                if (_menus?.Top is { } top && top.Pick(want)) GD.Print($"[pick] {want}");
+                else GD.Print($"[pick] no row '{want}' — showing: {_menus?.Top?.RowsForDiag() ?? "(no menu open)"}");
+            }
+            else if ((tl.StartsWith("@keydown ") || tl.StartsWith("@keyup ")) && System.Enum.TryParse<Key>(tl[(tl.IndexOf(' ') + 1)..].Trim(), true, out var hk))
+            {
+                // Test: hold a key down until the matching @keyup ("@keydown W" walks forward).
+                bool down = tl.StartsWith("@keydown ");
+                Input.ParseInputEvent(new InputEventKey { Keycode = hk, PhysicalKeycode = hk, Pressed = down });
+                GD.Print($"[key] {hk} {(down ? "down" : "up")} at ({ws.X:0.0}, {ws.Z:0.0})");
+            }
+            else if (tl.StartsWith("@key "))
+            {
+                // Test: press and release a key through Godot's input, as the keyboard would ("@key P").
+                if (System.Enum.TryParse<Key>(tl[5..].Trim(), true, out var tk))
+                {
+                    // Modifiers held with @keydown ride along, as a real keyboard reports them.
+                    bool ctrl = Input.IsKeyPressed(Key.Ctrl), alt = Input.IsKeyPressed(Key.Alt), shift = Input.IsKeyPressed(Key.Shift);
+                    Input.ParseInputEvent(new InputEventKey { Keycode = tk, PhysicalKeycode = tk, Pressed = true, CtrlPressed = ctrl, AltPressed = alt, ShiftPressed = shift });
+                    Input.ParseInputEvent(new InputEventKey { Keycode = tk, PhysicalKeycode = tk, Pressed = false, CtrlPressed = ctrl, AltPressed = alt, ShiftPressed = shift });
+                    GD.Print($"[key] {(ctrl ? "Ctrl+" : "")}{(alt ? "Alt+" : "")}{(shift ? "Shift+" : "")}{tk}");
+                }
+            }
+            else if (tl.StartsWith("@lua "))
+            {
+                // Test: "@lua <addon> <expression>" prints the expression evaluated in that addon.
+                var lp = tl[5..].Trim();
+                int lsp = lp.IndexOf(' ');
+                if (lsp > 0 && _addons is not null) GD.Print($"[lua] {lp} = {_addons.Eval(lp[..lsp], lp[(lsp + 1)..])}");
+            }
+            else if (tl.StartsWith("@forget "))
+            {
+                // Test: wipe what we know of an entity, as a lost spawn packet would, so the resync is exercised.
+                string fn = tl[8..].Trim();
+                foreach (var fe in System.Linq.Enumerable.ToArray(ws.Entities.Values))
+                    if (fe.Name.Contains(fn, System.StringComparison.OrdinalIgnoreCase))
+                    {
+                        fe.Name = ""; fe.Look = default; fe.FirstSeenMs = ws.NowMs;
+                        GD.Print($"[entities] forgot 0x{fe.Id:X} ('{fn}')");
+                        break;
+                    }
+            }
+            else if (tl.StartsWith("@adjust ") && int.TryParse(tl[8..].Trim(), out var adjBy))
+                GD.Print(_menus?.Top?.AdjustCursor(adjBy) == true ? $"[adjust] {adjBy}" : "[adjust] the cursor row has no value to step");
+            else RunMacroLine(tl);
+            _typeAtMs = now + 4000;
+        }
+        if (ws.ChatSeq == _typeSeenSeq) return;
+        XiHeadless.Game.ChatLine[] lines;
+        try { lines = System.Linq.Enumerable.ToArray(ws.ChatLog); } catch { return; }
+        long fresh = System.Math.Min(ws.ChatSeq - _typeSeenSeq, lines.Length);
+        _typeSeenSeq = ws.ChatSeq;
+        for (long i = lines.Length - fresh; i < lines.Length; i++)
+        {
+            var l = lines[i];
+            var shown = new System.Text.StringBuilder();
+            foreach (char c in l.Message) shown.Append(c < ' ' || c > '~' ? $"<{(int)c:X2}>" : c.ToString());
+            GD.Print($"[chatlog] kind={l.Kind} {l.Sender}: {shown}");
+        }
+    }
+
+    // The zone's own trigger boxes (Vellichor.Dat.ZoneLineBoxes), by code, for the zone ZoneLineTick last
+    // saw. A line with a box fires when we step inside the box, which is what retail does; a line without
+    // one falls back to the old radius round its landing point.
+    private System.Collections.Generic.Dictionary<uint, Vellichor.Dat.ZoneLineBoxes.Box> _zoneBoxes = new();
+    private ushort _zoneBoxesFor = ushort.MaxValue;
+
+    private void LoadZoneBoxes(ushort zone)
+    {
+        _zoneBoxesFor = zone;
+        _zoneBoxes = new();
+        if (_dat is null) return;
+        try
+        {
+            foreach (var b in Vellichor.Dat.ZoneLineBoxes.Decode(_dat.ReadFileId(ZoneCatalog.FileIdFor(zone))))
+                _zoneBoxes[b.Code] = b;
+        }
+        catch (System.Exception e) { GD.Print($"[zoneline] zone {zone}: no trigger boxes ({e.GetType().Name})"); }
+    }
+
+    /// The zone's lines, plus its Mog House door when it has one. The door is a zone line with destination
+    /// zone 0 in the server's table ("zmrk" in Windurst Woods, painted on the map as Residential Area); the
+    /// server answers its 0x05E by putting us in our own Mog House.
+    private static System.Collections.Generic.List<XiHeadless.Game.ZoneLine> LinesAndDoors(ushort zone)
+    {
+        var list = new System.Collections.Generic.List<XiHeadless.Game.ZoneLine>(XiHeadless.Game.Zonelines.From(zone));
+        if (XiHeadless.Game.ZoneGraph.MogHouseEntry.TryGetValue(zone, out var door) && !list.Exists(l => l.RectId == door))
+            list.Add(new XiHeadless.Game.ZoneLine(door, zone, 0, float.NaN, float.NaN, float.NaN));
+        return list;
+    }
+
+    private bool InZoneLine(XiHeadless.Game.WorldState ws, XiHeadless.Game.ZoneLine l)
+    {
+        if (_zoneBoxes.TryGetValue(l.RectId, out var box)) return box.Contains(ws.X, ws.Y, ws.Z);
+        if (float.IsNaN(l.TriggerX)) return false;   // a door we have no box for: nothing to test against
+        var (h, v) = ZoneLineDistance(ws, l);
+        return h < ZoneLineRadius && v < ZoneLineFloor;
+    }
+
+    private void ZoneLineTick(XiHeadless.Game.WorldState ws)
+    {
+        if (_bridge is null || !ws.InZone || _playerBody is null) return;
+        // Inside a Mog House the zone id is still the town's, but none of the town's lines are there; the
+        // way out is the room's own exit. Forget the zone so walking back out re-arms it from scratch.
+        if (ws.MogHouseModel != 0 && Vellichor.UI.Menus.GameData.HasMogHouse(ws.ZoneId)) { _zoneLineZone = ushort.MaxValue; MogDoorTick(ws); return; }
+        _mogDoors = null;
+        if (ws.ZoneId != _zoneBoxesFor) LoadZoneBoxes(ws.ZoneId);
+        var lines = LinesAndDoors(ws.ZoneId);
+
+        // New zone: forget the old one and disarm whatever we arrived standing in.
+        if (ws.ZoneId != _zoneLineZone)
+        {
+            _zoneLineZone = ws.ZoneId;
+            _zoneLineDisarmed.Clear();
+            _zoneLinePending = 0;
+            _zoneLineAttempts = 0;
+            int boxed = 0;
+            foreach (var l in lines)
+            {
+                if (_zoneBoxes.ContainsKey(l.RectId)) { boxed++; if (InZoneLine(ws, l)) _zoneLineDisarmed.Add(l.RectId); }
+                else if (!float.IsNaN(l.TriggerX) && ZoneLineDistance(ws, l) is var d && d.h < ZoneLineArmRadius && d.v < ZoneLineFloor)
+                    _zoneLineDisarmed.Add(l.RectId);
+            }
+            GD.Print($"[zoneline] zone {ws.ZoneId}: {lines.Count} line(s), {boxed} with trigger boxes from the zone DAT");
+            if (_zoneLineDisarmed.Count > 0)
+                GD.Print($"[zoneline] zone {ws.ZoneId}: arrived on {_zoneLineDisarmed.Count} line(s), disarmed until we walk clear");
+            return;
+        }
+
+        // The server silently drops 0x05E during a cutscene (status 4) or while dead (status 3).
+        if (ws.ServerStatus is 3 or 4)
+        {
+            if (System.Environment.GetEnvironmentVariable("VELLICHOR_WALKTOLINE") == "1" && Time.GetTicksMsec() > _zoneLineDbgMs)
+            { _zoneLineDbgMs = Time.GetTicksMsec() + 1000; GD.Print($"[zoneline] waiting: server status {ws.ServerStatus}"); }
+            return;
+        }
+
+        XiHeadless.Game.ZoneLine? hit = null;
+        foreach (var l in lines)
+        {
+            if (_zoneLineDisarmed.Contains(l.RectId))
+            {
+                bool clear = _zoneBoxes.ContainsKey(l.RectId)
+                    ? !InZoneLine(ws, l)
+                    : ZoneLineDistance(ws, l) is var d && (d.h > ZoneLineArmRadius || d.v > ZoneLineFloor);
+                if (clear)
+                {
+                    _zoneLineDisarmed.Remove(l.RectId);
+                    GD.Print($"[zoneline] armed line {l.RectId} to zone {l.To}");
+                }
+                continue;
+            }
+            if (InZoneLine(ws, l)) { hit = l; break; }
+        }
+
+        // Verification hook (VELLICHOR_WALKTOLINE=1): walk to the nearest armed line in the zone the session
+        // started in, once, so a live run proves the crossing by actually walking into it.
+        if (_zoneLineWalkZone == ushort.MaxValue) _zoneLineWalkZone = ws.ZoneId;
+        if (System.Environment.GetEnvironmentVariable("VELLICHOR_WALKTOLINE") == "1"
+            && ws.ZoneId == _zoneLineWalkZone && _navTarget is null && hit is null)
+        {
+            XiHeadless.Game.ZoneLine? best = null; float bestH = float.MaxValue;
+            foreach (var l in lines)
+                if (!_zoneLineDisarmed.Contains(l.RectId) && LineTarget(l) is { } t
+                    && Mathf.Sqrt((ws.X - t.X) * (ws.X - t.X) + (ws.Z - t.Z) * (ws.Z - t.Z)) is var h && h < bestH)
+                { bestH = h; best = l; }
+            if (best is { } b && LineTarget(b) is { } bt)
+            {
+                _navTarget = new Vector3(-bt.X, EntityRenderer.YSign * bt.Y, bt.Z);
+                _navStop = 0.3f;
+                GD.Print($"[zoneline] walk test: heading for line {b.RectId} to zone {b.To}, {bestH:0.0}y away");
+            }
+        }
+
+        if (System.Environment.GetEnvironmentVariable("VELLICHOR_WALKTOLINE") == "1" && Time.GetTicksMsec() > _zoneLineDbgMs)
+        {
+            _zoneLineDbgMs = Time.GetTicksMsec() + 1000;
+            float nearest = float.MaxValue;
+            foreach (var l in lines)
+                if (LineTarget(l) is { } t) nearest = Mathf.Min(nearest, Mathf.Sqrt((ws.X - t.X) * (ws.X - t.X) + (ws.Z - t.Z) * (ws.Z - t.Z)));
+            GD.Print($"[zoneline] walk test: pos ({ws.X:0.0},{ws.Y:0.0},{ws.Z:0.0}) nearest line {nearest:0.0}y moving={ws.Moving} nav={(_navTarget is null ? "none" : "set")}");
+        }
+
+        if (hit is not { } line) { _zoneLinePending = 0; _zoneLineAttempts = 0; return; }
+
+        // One send can be lost over UDP; retry about once a second while we stay in the line.
+        ulong now = Time.GetTicksMsec();
+        if (line.RectId != _zoneLinePending) { _zoneLinePending = line.RectId; _zoneLineAttempts = 0; _zoneLineNextMs = 0; }
+        if (now < _zoneLineNextMs || _zoneLineAttempts >= 8) return;
+        _zoneLineAttempts++;
+        _zoneLineNextMs = now + 1200;
+        _bridge.RequestZoneLine(line.RectId, ws.X, ws.Y, ws.Z);
+        GD.Print($"[zoneline] zone {ws.ZoneId} -> {line.To}: sent 0x05E rect {line.RectId} (attempt {_zoneLineAttempts})");
+    }
+
+    // The Mog House room's door planes ('_' boxes in the room model's DAT), loaded on entering, and whether
+    // the exit prompt is already up for this visit to the door.
+    private System.Collections.Generic.List<Vellichor.Dat.ZoneLineBoxes.Box>? _mogDoors;
+    private bool _mogDoorPrompted;
+
+    /// Inside a Mog House: walking up to the door asks where to go, the way retail does. The room's DAT has
+    /// only the door plane, a box 0.2 deep, so "at the door" is within two yalms of it.
+    private void MogDoorTick(XiHeadless.Game.WorldState ws)
+    {
+        if (_mogDoors is null)
+        {
+            _mogDoors = new();
+            _mogDoorPrompted = true;   // we arrive standing at the door; walk away and back to be asked
+            int fid = ZoneCatalog.MogHouseFileId(ws.MogHouseModel);
+            if (fid > 0 && _dat is not null)
+                try { foreach (var b in Vellichor.Dat.ZoneLineBoxes.Decode(_dat.ReadFileId(fid))) if (b.Name.StartsWith('_')) _mogDoors.Add(b); }
+                catch { }
+            GD.Print($"[mog] room has {_mogDoors.Count} door(s)");
+        }
+        float nearest = float.MaxValue;
+        foreach (var d in _mogDoors) nearest = Mathf.Min(nearest, Mathf.Sqrt((ws.X - d.X) * (ws.X - d.X) + (ws.Z - d.Z) * (ws.Z - d.Z)));
+        // Verification hook: VELLICHOR_WALKTOLINE=1 walks to the door too, so a live run proves the way out.
+        if (System.Environment.GetEnvironmentVariable("VELLICHOR_WALKTOLINE") == "1" && _navTarget is null
+            && !_mogDoorPrompted && nearest > 2f && _mogDoors.Count > 0)
+        {
+            var door = _mogDoors[0];
+            _navTarget = new Vector3(-door.X, EntityRenderer.YSign * door.Y, door.Z);
+            _navStop = 1.5f;
+            GD.Print($"[mog] walk test: heading for the door, {nearest:0.0}y away");
+        }
+        if (nearest > 3f) { _mogDoorPrompted = false; return; }
+        if (nearest > 2f || _mogDoorPrompted || _menuCtx is null || _menus is null) return;
+        _mogDoorPrompted = true;
+        _menus.Open(new Vellichor.UI.Menus.MogExitMenu(_menuCtx, ZoneCatalog.NameFor(ws.ZoneId) ?? "town"));
+        GD.Print("[mog] at the door: asked where to go");
+    }
+
+    /// Where to walk to cross a line: its box centre when the zone DAT has one, else its landing point.
+    private Vector3? LineTarget(XiHeadless.Game.ZoneLine l)
+        => _zoneBoxes.TryGetValue(l.RectId, out var b) ? new Vector3(b.X, b.Y, b.Z)
+         : float.IsNaN(l.TriggerX) ? null : new Vector3(l.TriggerX, l.TriggerY, l.TriggerZ);
+
+    // Horizontal and vertical distance from the player to a line's trigger point. WorldState is
+    // Y-vertical, the same convention the generated trigger points use.
+    private static (float h, float v) ZoneLineDistance(XiHeadless.Game.WorldState ws, XiHeadless.Game.ZoneLine l)
+    {
+        float dx = ws.X - l.TriggerX, dz = ws.Z - l.TriggerZ;
+        return (Mathf.Sqrt(dx * dx + dz * dz), Mathf.Abs(ws.Y - l.TriggerY));
+    }
+
+    private int _arriveSeqApplied = -1;
+
+    /// Move the body to wherever the server last placed us. Must run before GodotToSelf each frame; otherwise
+    /// the body's old position is published over the server's new one. Seen live crossing from Windurst Woods
+    /// to Windurst Walls: the server put Zenku at (99.8, -5.6, -154.3) and the client kept reporting the
+    /// old Woods spot, which would then be sent to the server as our position in the new zone.
+    private void ApplyServerArrival(XiHeadless.Game.WorldState ws)
+    {
+        if (_playerBody is null) return;
+        int seq = ws.ArriveSeq;
+        if (seq == _arriveSeqApplied) return;
+        bool first = _arriveSeqApplied < 0;
+        _arriveSeqApplied = seq;
+        if (first) return;   // EnsurePlayerBody already spawned the body at this arrival
+        var to = new Vector3(-ws.ArriveX, EntityRenderer.YSign * ws.ArriveY, ws.ArriveZ);
+        _playerBody.Position = to;
+        _playerBody.ResetPhysicsInterpolation();   // a warp, not a step: draw it there now, not slid across
+        _playerBody.Velocity = Vector3.Zero;
+        _navTarget = null;
+        _pendingGroundSnap = 2;
+        GD.Print($"[arrive] server placed us at ({ws.ArriveX:0.0},{ws.ArriveY:0.0},{ws.ArriveZ:0.0}); body moved");
+    }
+
     private void EnsurePlayerBody(XiHeadless.Game.WorldState ws)
     {
         if (_playerBody is not null) return;
         _cam!.Active = false;
         var gpos = SelfToGodot(ws);
         float gx = gpos.X, gz = gpos.Z;
-        bool g = GroundYAt(gx, gz, gpos.Y, out var gy);
+        bool g = FloorNear(gx, gz, gpos.Y, out var gy);
         float spawnY = g ? gy : gpos.Y;
         GD.Print($"[player] '{ws.MyName}' serverXYZ=({ws.X:0.0},{ws.Y:0.0},{ws.Z:0.0}) godot=({gx:0.0},{gpos.Y:0.0},{gz:0.0}) " +
                  $"groundHit={(g ? gy.ToString("0.0") : "none")}. Move: WASD, orbit: ←/→ or right-drag, sprint: Shift.");
 
-        var body = new CharacterBody3D { Position = new Vector3(gx, spawnY, gz) };
+        // Steepest climb 55 degrees (GordianXI, measured; its 27-degree limit on small Stone planes is not modelled).
+        var body = new CharacterBody3D { Position = new Vector3(gx, spawnY, gz), FloorMaxAngle = Mathf.DegToRad(55f) };
         // Capsule roughly a character tall, sitting above the origin because the origin is at the feet.
         body.AddChild(new CollisionShape3D
         {
@@ -1092,6 +1736,14 @@ public partial class Main : Node3D
             Billboard = BaseMaterial3D.BillboardModeEnum.Enabled, FontSize = 48, NoDepthTest = true,
         };
         body.AddChild(_playerTag);
+        _playerBlob = Render.BlobShadow.Make();
+        body.AddChild(_playerBlob);
+        body.Name = "Player";
+        // The body moves on the physics tick; interpolation draws it between ticks, so a display faster than
+        // the 60 Hz tick does not see it hold still every other frame (860 stalls in the first frame capture).
+        // The camera follows it on the same tick. Everything else moves in _Process and keeps it off.
+        body.PhysicsInterpolationMode = PhysicsInterpolationModeEnum.On;
+        if (_cam is not null) { _cam.PhysicsInterpolationMode = PhysicsInterpolationModeEnum.On; _cam.ResetPhysicsInterpolation(); }
         AddChild(body);
         _playerBody = body;
         // Ask for a ground snap now. Live, the colliders are built from the zone the SERVER named, well
@@ -1101,30 +1753,68 @@ public partial class Main : Node3D
         _pendingGroundSnap = 2;
     }
 
+    /// Put a decoded character model on the player body, with its animation driver, in place of the capsule.
+    private void AttachPlayerModel(Render.CharacterModel model, XiHeadless.Game.EntityLook look)
+    {
+        var buildClock = System.Diagnostics.Stopwatch.StartNew();
+        var (root, skel, _) = model.BuildInstance();
+        _playerBody!.AddChild(root);
+        double buildMs = buildClock.Elapsed.TotalMilliseconds;
+        _playerModel = root; _playerSkel = skel; _playerCharModel = model;
+        if (model.FindClip("") is not null)
+        {
+            _playerDriver = new Render.AnimationDriver();
+            _playerBody.AddChild(_playerDriver);
+            _playerClip = null;
+        }
+        if (_playerCapsule is not null) { _playerCapsule.Visible = false; }
+        GD.Print($"[self-model] built: {(look.Type == 0 ? $"whole-body model {look.ModelId}" : $"race={look.Race} face={look.Face} body={look.Body} main={look.Main}")} bones={model.BoneCount} clips=[{string.Join(",", model.ClipNames)}] in {buildMs:0} ms");
+    }
+
     /// Once the self appearance (WorldState.MyLook, from the 0x0A zone-in GrapIDTbl) is known, build the
     /// real player character model, attach it to the player body, hide the placeholder capsule, and drive
-    /// idle/walk from movement. One-shot upgrade; the capsule stays if the look never resolves.
+    /// idle/walk from movement. The capsule stays if the look never resolves.
     private void UpdatePlayerModel(XiHeadless.Game.WorldState ws)
     {
-        if (_playerModel is null && _entityModels is not null && ws.MyLook.Known && !_playerModelTried)
+        // Decoded on a worker like everyone else's (EntityModelCache.TryGet): built on the frame it froze the
+        // first frames after zone-in for ~140 ms. The capsule stands in until it lands.
+        if (_playerModel is null && _entityModels is not null && ws.MyLook.Known && !_playerModelTried
+            && _entityModels.TryGet(ws.MyLook, ws.MyName, out var model))
         {
             _playerModelTried = true;
-            var model = _entityModels.Get(ws.MyLook, ws.MyName);
-            if (model is not null)
-            {
-                var (root, skel, _) = model.BuildInstance();
-                _playerBody!.AddChild(root);
-                _playerModel = root; _playerSkel = skel; _playerCharModel = model;
-                if (model.FindClip("") is not null)
-                {
-                    _playerDriver = new Render.AnimationDriver();
-                    _playerBody.AddChild(_playerDriver);
-                    _playerClip = null;
-                }
-                if (_playerCapsule is not null) { _playerCapsule.Visible = false; }
-                GD.Print($"[self-model] built: race={ws.MyLook.Race} face={ws.MyLook.Face} body={ws.MyLook.Body} bones={model.BoneCount} clips=[{string.Join(",", model.ClipNames)}]");
-            }
+            _playerModelLook = ws.MyLook;
+            if (model is not null) AttachPlayerModel(model, ws.MyLook);
             else GD.Print($"[self-model] MyLook known (race={ws.MyLook.Race}) but model unresolved — keeping capsule");
+        }
+        // The look changed after the model was built: a gear swap (0x051), a costume, or Monstrosity's species
+        // body. The model was built once and never again, so our own character kept its zone-in gear whatever was
+        // equipped (a GearSwap swap changed nothing on screen) and a Monipulator stayed a Tarutaru. The new one
+        // decodes on a worker while the old one stays up, and replaces it when it lands.
+        else if (_playerModel is not null && _entityModels is not null && ws.MyLook.Known && !ws.MyLook.Equals(_playerModelLook)
+                 && _entityModels.TryGet(ws.MyLook, ws.MyName, out var changed))
+        {
+            _playerModelLook = ws.MyLook;
+            if (changed is not null)
+            {
+                _playerModel.QueueFree(); _playerModel = null;
+                _playerDriver?.QueueFree(); _playerDriver = null;
+                AttachPlayerModel(changed, ws.MyLook);
+                // The new model carries its weapons sheathed; the draw state below puts them back as they were.
+                _playerWeaponsDrawn = false;
+            }
+        }
+        _playerTintClock += GetProcessDeltaTime();
+        if (_playerModel is not null && _playerTint.Tick(_playerTintClock, _playerModel)) GD.Print($"[tint] our model -> {_playerTint.Now}");
+        // Our weapons come out while engaged and go back after (the server's status 1, or our own engage).
+        bool drawWeapons = ws.ServerStatus == 1 || _engaged;
+        if (_playerModel is not null && drawWeapons != _playerWeaponsDrawn)
+        {
+            _playerWeaponsDrawn = drawWeapons;
+            Render.CharacterModel.SetWeaponsDrawn(_playerModel, drawWeapons);
+            // The draw or sheathe motion with it: the battle set's in*/ot* clips (the lowest letter the set
+            // carries; the letters are a per-race local index with no weapon table behind them).
+            PlayerAction(drawWeapons ? "in" : "ot");
+            GD.Print($"[weapons] {(drawWeapons ? "drawn" : "sheathed")}");
         }
         // A one-shot action motion (our own swing, cast or weaponskill) owns the driver until it finishes;
         // locomotion selection resumes after that so the swing is not cut off on the next frame.
@@ -1136,13 +1826,29 @@ public partial class Main : Node3D
             // otherwise (the wlk0 clip carries a ~90-deg body turn, so running also fixes stray facing).
             // Engaged and standing still uses the combat stance (btl0/btl1) from the battle-motion DAT, the
             // same weapon-ready pose retail shows between swings.
-            string? want = ws.Moving
+            // Seated, by the server's animation in 0x037: 33 resting (/heal), 47 /sit, 63 to 83 a chair. All
+            // use a seated pose; a chair (63 to 83) takes the chair clip ce0 when the race's emote file has it.
+            bool chair = !ws.Moving && ws.ServerStatus is >= 63 and <= 83;
+            bool seated = !ws.Moving && ws.ServerStatus is 33 or 47 or (>= 63 and <= 83);
+            // Synthesizing (status 44, synthutils.cpp): the crystal effect's own "frst" scheduler plays ri0? on the
+            // crafter (ROM/16/58), a 15-frame crouch with the hands to the crystal, held at its last frame.
+            bool synthing = !ws.Moving && ws.ServerStatus == 44;
+            bool riding = MountTick(ws);
+            MusicTick(ws, riding);
+            string? want = synthing ? _playerCharModel.FindClip("ri0", "idl")
+                : riding ? _playerCharModel.FindClip(ws.Moving ? "cm1" : "cm0", "cm0")
+                : ws.Moving
                 ? (_walkMode ? _playerCharModel.FindClip("wlk", "mov", "run") : _playerCharModel.FindClip("run", "mov", "wlk"))
-                : (_engaged ? _playerCharModel.FindClip("btl", "idl", "dw0") : _playerCharModel.FindClip("idl", "dw0", "brth"));
+                // Seated holds si1 (si10 + si11); si0 sits down and si2 stands up.
+                : seated ? (chair ? _playerCharModel.FindClip("ce0", "si1", "si", "idl") : _playerCharModel.FindClip("si1", "si", "idl"))
+                // Engaged by either measure, the same one the weapon draw uses: the server's status 1 or our own.
+                : (_engaged || ws.ServerStatus == 1 ? _playerCharModel.FindClip("btl", "idl", "dw0") : _playerCharModel.FindClip("idl", "dw0", "brth"));
             want ??= _playerCharModel.FindClip("");
+            // The base layer is the motion's lower half ("...0"); the upper half goes on top below.
+            if (want is not null && _playerCharModel.MotionHalves(want).lower is { } lowerHalf) want = lowerHalf;
             if (want is not null && want != _playerClip && _playerCharModel.Clip(want) is { } c)
             {
-                _playerDriver.Setup(_playerSkel, c.tracks, c.frames, c.fps);
+                _playerDriver.Setup(_playerSkel, c.tracks, c.frames, c.fps, resetClock: synthing);
                 // Play BOTH halves, the same as every other entity does. FFXI splits a motion into a
                 // lower-body "...0" and an upper-body "...1" clip that run together, and this path only ever
                 // set the base, so the player ran with animated legs and a frozen torso and arms. These
@@ -1151,7 +1857,8 @@ public partial class Main : Node3D
                 if (upper is not null && upper != want && _playerCharModel.Clip(upper) is { } uc)
                     _playerDriver.SetOverlay(uc.tracks, uc.frames, uc.fps);
                 else _playerDriver.ClearOverlay();
-                _playerDriver.Loop = true;
+                _playerDriver.Label = upper is not null && upper != want ? $"{want}+{upper}" : want;
+                _playerDriver.Loop = !synthing;
                 _playerClip = want;
             }
         }
@@ -1167,26 +1874,100 @@ public partial class Main : Node3D
         // Collect world-space faces on the main thread (scene access), but move the expensive BVH build
         // (ConcavePolygonShape3D.SetFaces — ~1.3s for a big zone's ~900k tris) OFF the main thread so it
         // never hitches gameplay. Attach the finished shape back on the main thread via CallDeferred.
-        var faces = new System.Collections.Generic.List<Vector3>(1 << 16);
-        CollectFaces(zoneRoot, faces);
-        if (faces.Count == 0) return;
-        var arr = faces.ToArray();
+        // Collide with the zone's collision mesh, as retail does. Fall back to the visual meshes only for a
+        // zone that has none, so such a zone still has a floor.
+        var coll = zoneRoot.FindChild(Render.ZoneLoader.CollisionNodeName, false, false) as MeshInstance3D;
+        bool usingCollision = coll is not null;
+        // ZoneLoader leaves the collision triangles ready on the node; reading them back from the mesh
+        // (GetFaces) on the main thread cost a ~120 ms frame right after zone-in.
+        // The ready list is transformed in place rather than copied twice more: at 1.28 million vertices each copy
+        // is 15 MB of large-object garbage, and the gen2 collection it set off landed in the first frames of play.
+        Vector3[] arr;
+        byte[]? mats = null;
+        if (coll is not null && coll.HasMeta(Render.ZoneLoader.CollisionFacesMeta))
+        {
+            if (coll.HasMeta(Render.ZoneLoader.CollisionMaterialMeta))
+                mats = coll.GetMeta(Render.ZoneLoader.CollisionMaterialMeta).AsByteArray();
+            var xf = coll.GlobalTransform;
+            arr = coll.GetMeta(Render.ZoneLoader.CollisionFacesMeta).AsVector3Array();
+            for (int i = 0; i < arr.Length; i++) arr[i] = xf * arr[i];
+        }
+        else
+        {
+            var faces = new System.Collections.Generic.List<Vector3>(1 << 16);
+            CollectFaces(coll ?? zoneRoot, faces);
+            arr = faces.ToArray();
+        }
+        GD.Print($"[collision] {(usingCollision ? "zone collision mesh" : "visual meshes (zone has no collision mesh)")}: {arr.Length / 3:N0} triangles");
+        if (arr.Length == 0) return;
+        // Where the player is (or will spawn), so the floor under them is attached first.
+        var near = ActiveState is { } st ? SelfToGodot(st) : _cam?.GlobalPosition ?? Vector3.Zero;
+        // One ConcavePolygonShape3D for the zone froze the frame for over half a second (East Sarutabaruta,
+        // 427,794 triangles: 529 ms measured): building it on a worker only queues the work, and the physics
+        // server runs the BVH build on the main thread at its next call. So the faces are split into grid cells by
+        // triangle centre on a worker (cells do not overlap, so broadphase still culls them), and a few cells
+        // are attached per frame, nearest the player first (AttachColliderCells).
         System.Threading.Tasks.Task.Run(() =>
         {
-            var shape = new ConcavePolygonShape3D();
-            shape.SetFaces(arr);
+            // Each cell keeps its triangles' material bytes in the same order, so a ray's face_index on that
+            // cell's shape finds the terrain type and the wall and camera bits (CollisionMaterialAt).
+            var cells = new System.Collections.Generic.Dictionary<(int, int), (System.Collections.Generic.List<Vector3> Faces, System.Collections.Generic.List<byte> Mats)>();
+            bool haveMats = mats is not null && mats.Length == arr.Length / 3;
+            for (int i = 0; i + 2 < arr.Length; i += 3)
+            {
+                var c = (arr[i] + arr[i + 1] + arr[i + 2]) / 3f;
+                var key = ((int)Mathf.Floor(c.X / ColliderCell), (int)Mathf.Floor(c.Z / ColliderCell));
+                if (!cells.TryGetValue(key, out var cell)) cells[key] = cell = (new(), new());
+                cell.Faces.Add(arr[i]); cell.Faces.Add(arr[i + 1]); cell.Faces.Add(arr[i + 2]);
+                if (haveMats) cell.Mats.Add(mats![i / 3]);
+            }
+            float Dist((int x, int z) k) => new Vector2((k.x + 0.5f) * ColliderCell - near.X, (k.z + 0.5f) * ColliderCell - near.Z).Length();
+            var order = new System.Collections.Generic.Queue<(Vector3[] Faces, byte[]? Mats)>();
+            foreach (var kv in System.Linq.Enumerable.OrderBy(cells, kv => Dist(kv.Key)))
+                order.Enqueue((kv.Value.Faces.ToArray(), haveMats ? kv.Value.Mats.ToArray() : null));
             Callable.From(() =>
             {
-                if (!GodotObject.IsInstanceValid(zoneRoot)) { shape.Dispose(); return; }
-                var body = new StaticBody3D();
-                body.AddChild(new CollisionShape3D { Shape = shape });
-                zoneRoot.AddChild(body);
-                // The player spawns before this collider exists, so its first ground raycast finds nothing
-                // and it stands at the raw server Y, which can be inside the terrain. Re-snap now that the
-                // floor is real. Physics needs a tick to index the new body, so let _Process consume it.
-                _pendingGroundSnap = 2;
+                // A zone change started (or finished) while the cells were sorted: they belong to the old zone.
+                if (!GodotObject.IsInstanceValid(zoneRoot) || zoneRoot != _zoneNode || _zoneLoadInFlight) return;
+                _colliderCells = (zoneRoot, order, order.Count);
+                _colliderFrames = 0; _colliderWorstMs = 0;
             }).CallDeferred();
         });
+    }
+
+    private const float ColliderCell = 128f;
+    private (Node Zone, System.Collections.Generic.Queue<(Vector3[] Faces, byte[]? Mats)> Cells, int Total)? _colliderCells;
+    private int _colliderFrames;
+    private double _colliderWorstMs;
+
+    /// Attaches queued zone collider cells for up to 4 ms a frame (see BuildColliders).
+    private void AttachColliderCells()
+    {
+        if (_colliderCells is not { } q) return;
+        if (!GodotObject.IsInstanceValid(q.Zone)) { _colliderCells = null; return; }
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        bool first = q.Cells.Count == q.Total;
+        while (q.Cells.Count > 0 && clock.Elapsed.TotalMilliseconds < 4)
+        {
+            var (cellFaces, cellMats) = q.Cells.Dequeue();
+            var shape = new ConcavePolygonShape3D();
+            shape.SetFaces(cellFaces);
+            var body = new StaticBody3D();
+            if (cellMats is not null) body.SetMeta(Render.ZoneLoader.CollisionMaterialMeta, cellMats);
+            body.AddChild(new CollisionShape3D { Shape = shape });
+            q.Zone.AddChild(body);
+        }
+        _colliderFrames++;
+        _colliderWorstMs = System.Math.Max(_colliderWorstMs, clock.Elapsed.TotalMilliseconds);
+        // The player spawns before the floor exists, so its first ground raycast finds nothing and it stands at
+        // the raw server Y, which can be inside the terrain. Re-snap once the cells nearest it are in. Physics
+        // needs a tick to index the new bodies, so let _Process consume it.
+        if (first) _pendingGroundSnap = 2;
+        if (q.Cells.Count == 0)
+        {
+            GD.Print($"[collision] {q.Total} collider cells attached over {_colliderFrames} frames, worst frame {_colliderWorstMs:0.0} ms");
+            _colliderCells = null;
+        }
     }
 
     private static void CollectFaces(Node n, System.Collections.Generic.List<Vector3> faces)
@@ -1205,6 +1986,70 @@ public partial class Main : Node3D
     {
         _entityModels ??= new EntityModelCache(_dat, _corpusDir, ProjectSettings.GlobalizePath("res://data/models"));
         r.Models = _entityModels;
+        r.ActionData = ActionDataFor;
+        r.PlayerMotions = data =>
+        {
+            // The weapon skill's swing replaces the generic one: merge its clips, play each on schedule.
+            if (_playerCharModel is null || _playerCharModel.AddClips(data.Source) == 0) return;
+            foreach (var (clip, start) in data.Motions)
+                GetTree().CreateTimer(start).Timeout += () => { PlayerAction(clip); GD.Print($"[wsmotion] '{clip}' (clip '{_playerClip ?? "-"}')"); };
+        };
+        r.PlayerPosition = () => _playerBody?.GlobalPosition;
+        r.PlayerClips = src => _playerCharModel?.AddClips(src);
+        r.PlayerReleaseHold = () => _playerActionUntilMs = 0;
+        r.PlayerTints = (fx, onTarget) => _playerTint.Queue(fx, onTarget, _playerTintClock);
+        r.PlayerMotion = (clip, holdMs) => { PlayerAction(clip, holdMs); GD.Print($"[sched] our motion '{clip}' (clip '{_playerClip ?? "-"}')"); };
+        r.ZoneEffects = () =>
+        {
+            if (_zoneEffectsPath != _zoneDatPath)
+            {
+                _zoneEffectsPath = _zoneDatPath;
+                try { _zoneEffects = _zoneDatPath is null ? null : Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes(_zoneDatPath)); }
+                catch { _zoneEffects = null; }
+            }
+            return _zoneEffects;
+        };
+        r.GroundNear = (x, z, y) => FloorNear(x, z, y, out var g) ? g : null;
+        r.LiftStops = element =>
+        {
+            if (ActiveState is { } ls && ls.ZoneId != _zoneBoxesFor) LoadZoneBoxes(ls.ZoneId);
+            if (element.Length != 4) return null;
+            uint code = (uint)(element[0] | element[1] << 8 | element[2] << 16 | element[3] << 24);
+            return _zoneBoxes.TryGetValue(code, out var b) ? b.LiftStops : null;
+        };
+        r.PlayerTransform = () => _playerModel?.GlobalTransform ?? _playerBody?.GlobalTransform;
+        r.MessageShowsAmount = id => ZoneDialogs?.BattleShowsAmount(id) ?? true;
+    }
+
+    // Decoded spell effects by DAT path, so a spell cast twice decodes once.
+    private readonly System.Collections.Generic.Dictionary<string, Vellichor.Dat.EffectData?> _spellFx = new();
+
+    /// An action's effect played once, or null: a spell (0x028 category 4) or job ability (6) through
+    /// GameData.SpellEffect / AbilityEffect to its DAT, a weapon skill (3) through the actor's race.
+    private Vellichor.Dat.EffectData? ActionDataFor(int category, int id, int race)
+    {
+        string? rel = null;
+        if (category == 4) Vellichor.UI.Menus.GameData.SpellEffect.TryGetValue(id, out rel);
+        else if (category == 6) Vellichor.UI.Menus.GameData.AbilityEffect.TryGetValue(id, out rel);
+        else if (category == 11) Vellichor.UI.Menus.GameData.MonsterSkillEffect.TryGetValue(id, out rel);
+        else if (category == 3 && race != 0 && Vellichor.UI.Menus.GameData.WeaponSkillEffect.TryGetValue(id, out var byRace))
+            byRace.TryGetValue(race, out rel);
+        return rel is null ? null : EffectDat(rel, $"action {category}/{id}{(race > 0 ? $" race {race}" : "")}");
+    }
+
+    /// An effect DAT (a path under the install) decoded once and cached, or null when it is missing.
+    private Vellichor.Dat.EffectData? EffectDat(string rel, string why)
+    {
+        if (_dat is null) return null;
+        if (!_spellFx.TryGetValue(rel, out var eff))
+        {
+            string full = System.IO.Path.Combine(_corpusDir, rel.Replace('/', System.IO.Path.DirectorySeparatorChar));
+            try { eff = System.IO.File.Exists(full) ? Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes(full)) : null; }
+            catch { eff = null; }
+            _spellFx[rel] = eff;
+            GD.Print($"[spellfx] {why}: {rel} {(eff is null ? "missing" : eff.Diag)}");
+        }
+        return eff;
     }
 
     // Self and entity positions use ONE convention: Y is the vertical, Z is the horizontal z. So this is
@@ -1246,6 +2091,8 @@ public partial class Main : Node3D
     /// the battle-motion DAT is merged and that a swing is visible without needing a live mob.
     private bool _swingTest;
     private int _swingFrames;
+    private int _swingStanceAt;   // the frame SWINGTEST read the stance at, once the draw had finished
+    private int _swingDrawDoneAt; // the frame the weapon-draw motion ended
 
     private ulong _playerActionUntilMs;
     private int _playerSwingVariant;
@@ -1259,16 +2106,29 @@ public partial class Main : Node3D
         if (_sky is not null && _playerBody is not null) _sky.SetPrecipAnchor(_playerBody);
     }
 
-    private void PlayerAction(string motion)
+    /// <param name="holdMs">how long the motion owns the driver, holding its last frame (0: its own length), as
+    /// EntityRenderer.PlayAction does for everyone else; a cast's start pose holds until its finish replaces it.</param>
+    private void PlayerAction(string motion, double holdMs = 0)
     {
         if (_playerDriver is null || _playerCharModel is null || _playerSkel is null) return;
         if (_playerCharModel.FindClip(motion) is not { } name) return;
-        if (_playerCharModel.Clip(name) is not { } c) return;
-        _playerDriver.Setup(_playerSkel, c.tracks, c.frames, c.fps);
-        _playerDriver.Loop = false;
-        _playerClip = name;
+        // A motion stored as a lower/upper pair (wav0 + wav1) plays both halves, as EntityRenderer does.
+        var (lo, up) = _playerCharModel.MotionHalves(name);
+        if (_playerCharModel.Clip(lo ?? name) is not { } c) return;
+        // A one-shot starts at its first frame. Without the reset it began wherever the idle loop's clock
+        // stood: the frame capture caught every swing starting partway in.
+        _playerDriver.Setup(_playerSkel, c.tracks, c.frames, c.fps, resetClock: true);
         double dur = c.fps > 0 ? c.frames / (double)c.fps : 0.5;
-        _playerActionUntilMs = Time.GetTicksMsec() + (ulong)System.Math.Max(300.0, dur * 1000.0);
+        if (up is not null && up != (lo ?? name) && _playerCharModel.Clip(up) is { } u)
+        {
+            _playerDriver.SetOverlay(u.tracks, u.frames, u.fps);
+            if (u.fps > 0) dur = System.Math.Max(dur, u.frames / (double)u.fps);
+        }
+        else _playerDriver.ClearOverlay();
+        _playerDriver.Label = up is not null && up != (lo ?? name) ? $"{lo ?? name}+{up}" : lo ?? name;
+        _playerDriver.Loop = false;
+        _playerClip = lo ?? name;
+        _playerActionUntilMs = Time.GetTicksMsec() + (ulong)(holdMs > 0 ? holdMs : System.Math.Max(300.0, dur * 1000.0));
     }
 
     /// Watch the combat feed for actions WE performed and animate them. The entity renderer does the same
@@ -1281,7 +2141,10 @@ public partial class Main : Node3D
     /// whole login, because the server has already torn the session down and there is nothing to resume.
     private void ReconnectWatch()
     {
-        if (_bridge is null || _reconnecting) return;
+        // Not while logging out: the server goes quiet once its logout timer runs out, inside the 40 s we hold the
+        // session, and reading that silence as a dropped link started a reconnect that would log the character
+        // straight back in (a live run that typed /logout ended "observe done: link lost, reconnecting").
+        if (_bridge is null || _reconnecting || _quitting || _liveLoggingOut) return;
         if (!_bridge.LinkDropped) { _linkLostAtMs = 0; return; }
         if (!_bridge.CanReconnect)
         {
@@ -1310,6 +2173,8 @@ public partial class Main : Node3D
     }
 
     private bool _wasDead;
+    private int _synthSeen;
+    private int _ownEmoteSeen;
 
     /// FFXI opens the death menu the instant HP hits 0 and takes it away when you are back up. Watching Hpp
     /// rather than a packet means this works for every cause of death, including falling to a DoT tick.
@@ -1347,14 +2212,19 @@ public partial class Main : Node3D
             if (e.Seq <= _lastPlayerFxSeq) continue;
             _lastPlayerFxSeq = e.Seq;
             if (e.Actor != ws.MyId || e.Target == ws.MyId) continue;
-            if (e.Category == 4) { PlayerAction("mb"); continue; }      // casting
+            if (e.Kind == 3) continue;                                  // an ability with no number: no swing
+            // A weapon skill with its own DAT plays its own swing (EntityRenderer -> PlayerMotions).
+            if (e.Category == 3 && Vellichor.UI.Menus.GameData.WeaponSkillEffect.ContainsKey((int)e.ActionId)) { _autoEngaged = true; continue; }
+            // Casting: the spell's own finish scheduler plays through EntityRenderer (CastFinish); the generic
+            // "mb" is left for a spell whose DAT names none.
+            if (e.Category == 4) { if (_entityRenderer?.CastFinish(e) is null) PlayerAction("mb"); continue; }
             int have = 0;
             while (have < 5 && _playerCharModel?.FindClip($"at{have}") is not null) have++;
             string motion = have == 0 ? "at0" : $"at{_playerSwingVariant++ % have}";
             PlayerAction(motion);
             // Says out loud that a real 0x028 of OURS reached the animation driver. Without it a live run
             // can only show the packet arriving, not that the swing actually played.
-            XiHeadless.Log.Info($"[selfswing] 0x028 actor=0x{e.Actor:X} target=0x{e.Target:X} -> motion '{motion}' clip '{_playerClip}'");
+            XiHeadless.Log.Always($"[selfswing] 0x028 actor=0x{e.Actor:X} target=0x{e.Target:X} -> motion '{motion}' clip '{_playerClip}'");
             // Our own swing coming back off the wire IS the engage confirmation. 0x037's status byte never
             // reads 1 for the self here, so without this the auto-engage retry kept re-sending every 1.5s
             // for the whole fight.
@@ -1366,6 +2236,7 @@ public partial class Main : Node3D
     /// reporting the sun elevation, energy and fog the driver produces. Confirms the curve is monotonic
     /// through dawn and dusk and that each weather id maps to a distinct look.
     private bool _skyTest;
+    private bool _playerWeaponsDrawn;
 
     /// Zone-change check (VELLICHOR_ZONETEST=1). Seeds the world with per-zone state that MUST NOT survive a
     /// zone line (entities, an open shop, a target) alongside state that MUST (party, buffs, inventory, gil),
@@ -1450,6 +2321,28 @@ public partial class Main : Node3D
         GD.Print("[tottest] DONE");
     }
 
+    /// Colour-op check (offline, VELLICHOR_TINT=<spell id>): ten world ticks in, once the demo crowd has nodes, the spell
+    /// lands on the Hume (entity 200), and fifteen ticks later the frame goes to /tmp/vel-tint-mid.png (the harness's
+    /// own shot frame does not line up with world ticks). Fire (144) tints its target; EntityRenderer logs "[tint]".
+    private int _tintFrames;
+    private void TintTestTick()
+    {
+        if (!uint.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_TINT"), out var spell)) return;
+        _tintFrames++;
+        if (_localState is null) return;
+        if (_tintFrames == 10)
+        {
+            _localState.AddCombatFx(200, 50, 0, _localState.NowMs, 204, 4, spell);
+            GD.Print($"[tint] landed spell {spell} on the Hume");
+        }
+        // Its own frame a quarter second in, inside Fire's orange (the harness's shot frame does not line up).
+        if (_tintFrames == 25)
+        {
+            GetViewport().GetTexture().GetImage().SavePng("/tmp/vel-tint-mid.png");
+            GD.Print("[tint] saved /tmp/vel-tint-mid.png");
+        }
+    }
+
     private void FxTestTick()
     {
         if (!_fxTest) return;
@@ -1497,11 +2390,16 @@ public partial class Main : Node3D
         }
         if (_fxFrames == 60)
         {
-            int emitters = 0;
-            foreach (var c in _entityRenderer.GetChildren()) if (c is GpuParticles3D) emitters++;
-            GD.Print(emitters >= 8
-                ? $"[fxtest] PASS {emitters} burst emitters alive after 8 events"
-                : $"[fxtest] FAIL only {emitters} emitter(s) spawned");
+            // Each event leaves a burst, or the spell's own effect when its DAT has decoded drawables.
+            int emitters = 0, spellFx = 0;
+            foreach (var c in _entityRenderer.GetChildren())
+            {
+                if (c is GpuParticles3D) emitters++;
+                else if (c is Node n && n.IsInGroup(Render.EffectPlayer.OneShotGroup)) spellFx++;
+            }
+            GD.Print(emitters + spellFx >= 8
+                ? $"[fxtest] PASS 8 events drew {emitters} burst(s) and {spellFx} spell effect(s)"
+                : $"[fxtest] FAIL only {emitters} burst(s) and {spellFx} spell effect(s) for 8 events");
             GD.Print("[fxtest] DONE");
             _fxTest = false;
         }
@@ -1685,7 +2583,7 @@ public partial class Main : Node3D
         // screenshot cannot show this (the sky is a thin band behind terrain at eye level), so assert the
         // colours the driver actually set against the table decoded straight from the DAT.
         if (_sky.UsingZoneLighting && _dat is not null &&
-            _dat.ResolveFileId(Vellichor.Render.ZoneCatalog.FileIdFor(_loadedZone)) is { } zonePath &&
+            _dat.ResolveFileId(LoadedZoneFileId()) is { } zonePath &&
             System.IO.File.Exists(zonePath))
         {
             var keys = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(zonePath));
@@ -1713,13 +2611,28 @@ public partial class Main : Node3D
         GD.Print(noonE > _sky.SunEnergy * 3f && noonP < _sky.SunPitchDeg
             ? $"[skytest] PASS noon brighter and higher than midnight ({noonE:0.00} vs {_sky.SunEnergy:0.00})"
             : $"[skytest] FAIL noon {noonE:0.00}/{noonP:0.0} vs midnight {_sky.SunEnergy:0.00}/{_sky.SunPitchDeg:0.0}");
-        // Exposure is what actually reads on pre-lit unshaded terrain, so assert on it too.
+        // What reads on the pre-lit terrain: with a table, the zone tint from its ambient (darker and bluer at
+        // night, never near black); without one, the post-process exposure curve.
         ws.GameTime = 12 * 144; ws.GameTimeRecvMs = ws.NowMs; _sky.Update(ws);
-        float noonX = _sky.Exposure;
+        float noonX = _sky.Exposure, noonT = _sky.ZoneTint.Luminance;
         ws.GameTime = 0; ws.GameTimeRecvMs = ws.NowMs; _sky.Update(ws);
-        GD.Print(noonX > _sky.Exposure * 2f
-            ? $"[skytest] PASS post-process exposure darkens at night ({noonX:0.00} -> {_sky.Exposure:0.00})"
-            : $"[skytest] FAIL exposure barely moves ({noonX:0.00} -> {_sky.Exposure:0.00})");
+        if (_sky.UsingZoneLighting)
+            GD.Print(noonT > _sky.ZoneTint.Luminance * 1.2f && _sky.ZoneTint.Luminance > 0.35f && _sky.ZoneTint.B > _sky.ZoneTint.R
+                ? $"[skytest] PASS zone tint darkens and blues at night without going black ({noonT:0.00} -> {_sky.ZoneTint})"
+                : $"[skytest] FAIL zone tint noon {noonT:0.00} night {_sky.ZoneTint}");
+        else
+            GD.Print(noonX > _sky.Exposure * 2f
+                ? $"[skytest] PASS post-process exposure darkens at night ({noonX:0.00} -> {_sky.Exposure:0.00})"
+                : $"[skytest] FAIL exposure barely moves ({noonX:0.00} -> {_sky.Exposure:0.00})");
+
+        // A zone lamp's day curve (Windurst Woods' "tilt"): off at noon, full at 21:00, ramping at dusk.
+        {
+            var tilt = new float[] { 0f, 5f, 0.267f, 5f, 0.309f, 0f, 0.734f, 0f, 0.767f, 5f, 1f, 5f };
+            float noon = Render.SkyDriver.LightFactor(tilt, 12f), night = Render.SkyDriver.LightFactor(tilt, 21f), dusk = Render.SkyDriver.LightFactor(tilt, 18f);
+            GD.Print(noon == 0f && night == 1f && dusk is > 0f and < 1f
+                ? $"[skytest] PASS lamps follow their day curve (noon {noon}, dusk {dusk:0.00}, night {night})"
+                : $"[skytest] FAIL lamp curve noon {noon} dusk {dusk} night {night}");
+        }
 
         // Clear weather is no longer "no fog": a zone with a lighting table hazes the far field at its own
         // distance. So the thing to count is ids whose fog differs from the CLEAR baseline, not ids with any
@@ -1757,8 +2670,11 @@ public partial class Main : Node3D
         // Side-on at chest height with a narrow field of view. The earlier attempt kept the default 75 deg
         // FOV, which put the character at a few dozen pixels no matter how close the camera sat; a long lens
         // is what fills the frame. Side-on because a swing reads from the side and not from behind.
-        var p = _playerBody.GlobalPosition + new Vector3(0, 0.95f, 0);
-        _cam.Fov = 22f;
+        // Aim height and lens are adjustable (VELLICHOR_CLOSEUP_Y, VELLICHOR_CLOSEUP_FOV): the defaults frame a
+        // full-size race and show only a Tarutaru's head.
+        float aimY = float.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_CLOSEUP_Y"), out var cy) ? cy : 0.95f;
+        var p = _playerBody.GlobalPosition + new Vector3(0, aimY, 0);
+        _cam.Fov = float.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_CLOSEUP_FOV"), out var cf) ? cf : 22f;
         // Stand in front of the character and slightly to its left, which is the angle a swing reads from.
         // The forward vector comes from the rendered skeleton, not the node yaw, because the FFXI root bone
         // carries a quarter turn that the node yaw compensates for (see EntityRenderer.HeadingOffset).
@@ -1779,13 +2695,13 @@ public partial class Main : Node3D
     {
         string? want = System.Environment.GetEnvironmentVariable("VELLICHOR_HOLDCLIP");
         if (want is null || _playerCharModel is null || _playerDriver is null || _playerSkel is null) return;
-        if (_playerClip == want) return;
-        if (_playerCharModel.FindClip(want) is not { } name || _playerCharModel.Clip(name) is not { } c) return;
-        _playerDriver.Setup(_playerSkel, c.tracks, c.frames, c.fps);
+        if (_playerClip is not null && _playerClip.StartsWith(want)) return;
+        // Through PlayerAction, so a lower/upper pair (wav0 + wav1) holds both halves.
+        PlayerAction(want);
+        if (_playerClip is null || !_playerClip.StartsWith(want)) return;
         _playerDriver.Loop = true;
-        _playerClip = name;
         _playerActionUntilMs = Time.GetTicksMsec() + 600000;   // stop locomotion from stealing it back
-        GD.Print($"[holdclip] {name} ({c.frames} frames @ {c.fps} fps)");
+        GD.Print($"[holdclip] {_playerClip}");
     }
 
     private void SwingTestTick()
@@ -1804,8 +2720,14 @@ public partial class Main : Node3D
             _engaged = true;
             return;
         }
-        if (_swingFrames == 60)
+        // Engaging draws the weapon first (the battle set's in* motion), then settles into the stance: wait for
+        // the draw to finish before reading the stance, or the check reads the draw.
+        if (_swingFrames >= 60 && _swingDrawDoneAt == 0 && (Time.GetTicksMsec() >= _playerActionUntilMs || _swingFrames > 600))
+            _swingDrawDoneAt = _swingFrames;
+        // A few frames on, so locomotion has picked the stance after the draw.
+        if (_swingDrawDoneAt > 0 && _swingStanceAt == 0 && _swingFrames >= _swingDrawDoneAt + 5)
         {
+            _swingStanceAt = _swingFrames;
             GD.Print(_playerClip is { } c && c.StartsWith("btl")
                 ? $"[swingtest] PASS engaged stance is '{c}'"
                 : $"[swingtest] FAIL engaged stance is '{_playerClip}', expected btl");
@@ -1817,7 +2739,7 @@ public partial class Main : Node3D
             GD.Print($"[swingtest] pushed a melee hit on 0x{target:X}");
             return;
         }
-        if (_swingFrames == 70)
+        if (_swingStanceAt > 0 && _swingFrames == _swingStanceAt + 10)
         {
             string clip = _playerClip ?? "(none)";
             GD.Print(clip.StartsWith("at")
@@ -1918,7 +2840,7 @@ public partial class Main : Node3D
         // finding nothing: Zzthenenfen sat about 57 units under Windurst Woods, so even the +40 retry
         // missed. Dropping a ray from above the zone bounds always catches the world from outside it. It
         // stays last because it is the one cast that can land a character standing indoors on the roof.
-        if (!GroundYAt(p.X, p.Z, p.Y, out var gy) && !GroundYAt(p.X, p.Z, p.Y + 40f, out gy)
+        if (!FloorNear(p.X, p.Z, p.Y, out var gy) && !GroundYAt(p.X, p.Z, p.Y + 40f, out gy)
             && !GroundYAt(p.X, p.Z, _zoneBounds.End.Y + 10f, out gy))
         {
             GD.Print($"[player] ground settle: still no floor here (at x={p.X:0.0} z={p.Z:0.0} y={p.Y:0.0}, " +
@@ -1927,6 +2849,7 @@ public partial class Main : Node3D
         }
         if (Mathf.Abs(gy + 0.05f - p.Y) < 0.01f) return;
         body.Position = new Vector3(p.X, gy + 0.05f, p.Z);
+        body.ResetPhysicsInterpolation();
         GD.Print($"[player] ground settle: y {p.Y:0.0} -> {gy + 0.05f:0.0}");
     }
 
@@ -1939,6 +2862,15 @@ public partial class Main : Node3D
         void Walk(Node x) { if (x is StaticBody3D) n++; foreach (var c in x.GetChildren()) Walk(c); }
         if (_zoneNode is not null) Walk(_zoneNode);
         return n;
+    }
+
+    /// The floor at a height the server gave us. A cast from just above the feet comes first and is kept
+    /// only when it lands within reach of that height: GroundYAt starts four units up, and in a Mog House it
+    /// met a beam 3.6 above the floor and stood the character on it, with the room out of sight below.
+    private bool FloorNear(float gx, float gz, float y, out float groundY)
+    {
+        if (GroundYAt(gx, gz, y - 3.5f, out groundY) && Mathf.Abs(groundY - y) < 1.5f) return true;
+        return GroundYAt(gx, gz, y, out groundY);
     }
 
     private bool GroundYAt(float gx, float gz, float fromY, out float groundY)
@@ -1959,20 +2891,100 @@ public partial class Main : Node3D
         return true;
     }
 
+    /// The collision material byte (MeshData.TriangleMaterial) of a ray hit on the zone collider, or -1 when the hit is
+    /// on something else or the zone carries no materials.
+    private static int CollisionMaterialAt(Godot.Collections.Dictionary hit)
+    {
+        if (!hit.TryGetValue("collider", out var c) || c.AsGodotObject() is not StaticBody3D body
+            || !body.HasMeta(Render.ZoneLoader.CollisionMaterialMeta)) return -1;
+        int face = hit.TryGetValue("face_index", out var f) ? f.AsInt32() : -1;
+        var mats = body.GetMeta(Render.ZoneLoader.CollisionMaterialMeta).AsByteArray();
+        return face >= 0 && face < mats.Length ? mats[face] : -1;
+    }
+
+    // Ground following, as GordianXI calibrated it against Windower captures (docs/world/collision-and-physics.md):
+    // the floor is the highest walkable face at most half a yalm above the feet and at most 60 below, faces up to 84
+    // degrees from flat count as ground, and a drop of more than half a yalm is a fall at 66 yalms/s^2 to 30 yalms/s
+    // (gravity and top speed measured, the threshold a guess).
+    private const float FloorReachUp = 0.5f, FloorReachDown = 60f, FallThreshold = 0.5f, FallGravity = 66f, MaxFallSpeed = 30f;
+    private static readonly float GroundMinNormalY = Mathf.Cos(Mathf.DegToRad(84f));
+    private float _fallSpeed, _fallFromY;
+    private double _lastRoam = -100;
+    private bool _autoHomepointed;
+
+    /// The floor under feet at height <paramref name="feetY"/>. Unlike GroundYAt, which starts four yalms up and takes
+    /// the first face it meets, this never climbs onto a bridge or ceiling overhead.
+    private bool FloorUnder(float gx, float gz, float feetY, out float groundY)
+    {
+        groundY = 0;
+        var space = GetWorld3D()?.DirectSpaceState;
+        if (space is null) return false;
+        float top = feetY + FloorReachUp, bottom = feetY - FloorReachDown;
+        for (int tries = 0; tries < 4 && top > bottom; tries++)
+        {
+            var q = PhysicsRayQueryParameters3D.Create(new Vector3(gx, top, gz), new Vector3(gx, bottom, gz));
+            if (_playerBody is { } self) q.Exclude = new Godot.Collections.Array<Rid> { self.GetRid() };
+            var hit = space.IntersectRay(q);
+            if (hit.Count == 0 || !hit.ContainsKey("position")) return false;
+            var hp = (Vector3)hit["position"];
+            var hn = hit.ContainsKey("normal") ? (Vector3)hit["normal"] : Vector3.Up;
+            if (hn.Y >= GroundMinNormalY) { groundY = hp.Y; return true; }
+            top = hp.Y - 0.01f;   // a sheer face: look past it
+        }
+        return false;
+    }
+
+    /// Settle the player on the floor under it, falling when the floor is more than half a yalm below where the feet
+    /// were at the start of the frame (<paramref name="startY"/>). Measured from there, not from the current height,
+    /// because the stair lift and MoveAndSlide both climb the capsule onto lips this frame: measured after them, a
+    /// blocked step read as a half-yalm drop and the character bobbed against the wall (Buburimu, live 2026-11-28).
+    private void FollowGround(CharacterBody3D body, float dt, float? startY = null)
+    {
+        var cur = body.Position;
+        float fromY = startY ?? cur.Y;
+        // Nothing in reach (the feet ended up just inside a slope): the old cast from above still finds the surface.
+        if (!FloorUnder(cur.X, cur.Z, cur.Y, out var gy) && !GroundYAt(cur.X, cur.Z, cur.Y, out gy)) { _fallSpeed = 0; return; }
+        float target = gy + 0.05f;
+        if (_fallSpeed > 0 || fromY - target > FallThreshold)
+        {
+            if (_fallSpeed == 0) _fallFromY = cur.Y;
+            _fallSpeed = Mathf.Min(_fallSpeed + FallGravity * dt, MaxFallSpeed);
+            float y = cur.Y - _fallSpeed * dt;
+            if (y <= target)
+            {
+                GD.Print($"[ground] landed after a {_fallFromY - target:0.00} yalm fall at ({cur.X:0.0}, {target:0.0}, {cur.Z:0.0}), last speed {_fallSpeed:0.0}/s");
+                y = target; _fallSpeed = 0;
+            }
+            body.Position = cur with { Y = y };
+        }
+        else body.Position = cur with { Y = target };
+    }
+
     /// Mouse camera control while in world: right-drag orbits (yaw/pitch), wheel zooms.
     public override void _Input(InputEvent e)
     {
         if (ActiveState is null || _zoneNode is null) return;
+        // A fish on the line takes the arrow keys (and Esc) before the camera and menus do.
+        if (e is InputEventKey fk && fk.Pressed && !fk.Echo && FishKey(fk.Keycode)) { GetViewport().SetInputAsHandled(); return; }
         if (_menus?.AnyOpen == true && e is InputEventMouse) return; // let the menu GUI take mouse input
+        // misc.mouse 0 (retail's Mouse: Off): the world ignores the mouse; camera and targeting are keys.
+        if (e is InputEventMouse && Vellichor.Controls.ClientSettings.GetInt("misc.mouse", 1) == 0)
+        {
+            if (_orbiting) { _orbiting = false; Input.MouseMode = Input.MouseModeEnum.Visible; }
+            return;
+        }
         if (e is InputEventMouseButton mb && mb.ButtonIndex == MouseButton.Right)
         {
             _orbiting = mb.Pressed;
             Input.MouseMode = _orbiting ? Input.MouseModeEnum.Captured : Input.MouseModeEnum.Visible;
         }
-        else if (e is InputEventMouseMotion mm && _orbiting)
+        else if (e is InputEventMouseMotion mm && _orbiting && !_cutsceneCamera)   // an event's cutscene owns the camera
         {
-            _camYaw -= mm.Relative.X * 0.005f;
-            _camPitch = Mathf.Clamp(_camPitch - mm.Relative.Y * 0.005f, -0.4f, 1.4f);
+            float look = 0.005f * (Vellichor.Controls.ClientSettings.GetInt("misc.camera_speed", 50) / 50f);
+            float invert = Vellichor.Controls.ClientSettings.GetInt("misc.mouse_look_invert", 0) != 0 ? -1f : 1f;
+            float invertX = Vellichor.Controls.ClientSettings.GetInt("misc.camera_invert_x", 0) != 0 ? -1f : 1f;
+            _camYaw -= mm.Relative.X * look * invertX;
+            _camPitch = Mathf.Clamp(_camPitch - mm.Relative.Y * look * invert, -0.4f, 1.4f);
         }
         else if (e is InputEventMouseButton wheel && wheel.Pressed && wheel.ButtonIndex is MouseButton.WheelUp or MouseButton.WheelDown)
         {
@@ -2019,23 +3031,15 @@ public partial class Main : Node3D
         if (menuOpen) return;
 
         // Fixed keys (not rebindable): party invite Y/N, Escape cancel chain.
-        if (!ctrl && k.Keycode == Key.Y && ActiveState is { PartyInvitePending: true } sy)
-        { _bridge?.RespondPartyInvite(true); sy.PartyInvitePending = false; GD.Print("[party] accepted invite"); return; }
-        if (!ctrl && k.Keycode == Key.N && ActiveState is { PartyInvitePending: true } sn)
-        { _bridge?.RespondPartyInvite(false); sn.PartyInvitePending = false; GD.Print("[party] declined invite"); return; }
+        if (!ctrl && k.Keycode is Key.Y or Key.N && ActiveState is { PartyInvitePending: true } sy)
+        { AnswerInvite(sy, k.Keycode == Key.Y); return; }
         // Trade uses the same two keys, and only when no party invite is up so the prompt is never
         // ambiguous. Y accepts the request, then confirms the contents once the window is open.
         if (!ctrl && k.Keycode is Key.Y or Key.N && ActiveState is { PartyInvitePending: false } st
             && (st.TradeRequested || st.TradeOpen))
         {
             bool yes = k.Keycode == Key.Y;
-            if (st.TradeRequested)
-            {
-                _bridge?.TradeRespond(yes ? Vellichor.Net.EntityBridge.TradeAccept : Vellichor.Net.EntityBridge.TradeCancel, st.TradeCounter);
-                st.TradeRequested = false;
-                if (!yes) st.TradeReset();
-                GD.Print($"[trade] {(yes ? "accepted" : "declined")} the request");
-            }
+            if (st.TradeRequested) AnswerTradeRequest(st, yes);
             else
             {
                 _bridge?.TradeRespond(yes ? Vellichor.Net.EntityBridge.TradeConfirm : Vellichor.Net.EntityBridge.TradeCancel, st.TradeCounter);
@@ -2060,7 +3064,7 @@ public partial class Main : Node3D
         // number and the HUD says so. The number is what the server acts on either way: it validates the
         // reply against the event id and passes the option straight to the zone script, so a quest branch
         // taken by number is the same branch a labelled menu would take.
-        if (!ctrl && !k.AltPressed && k.Keycode is >= Key.Key0 and <= Key.Key9 && ActiveState is { EventActive: true } es)
+        if (!ctrl && !k.AltPressed && k.Keycode is >= Key.Key0 and <= Key.Key9 && _evVm is null && ActiveState is { EventActive: true } es)
         {
             uint option = (uint)(k.Keycode - Key.Key0);
             _bridge?.EndEvent(es.EventNpcId, es.EventNpcIndex, es.EventId, mode: 1, endPara: option);
@@ -2090,8 +3094,14 @@ public partial class Main : Node3D
             case Vellichor.Controls.GameAction.Target: CycleTarget(); break;
             case Vellichor.Controls.GameAction.Sit: SitCmd(); break;
             case Vellichor.Controls.GameAction.Follow: ToggleFollow(); break;
+            case Vellichor.Controls.GameAction.LockOn: RunMacroLine("/lockon", injected: true); break;
+            case Vellichor.Controls.GameAction.FirstPerson: _firstPerson = !_firstPerson; GD.Print($"[camera] {(_firstPerson ? "first" : "third")} person"); break;
             case Vellichor.Controls.GameAction.AutoRun: _autoRun = !_autoRun; GD.Print($"[move] auto-run {(_autoRun ? "on" : "off")}"); break;
-            case Vellichor.Controls.GameAction.Walk: _walkMode = !_walkMode; GD.Print($"[move] {(_walkMode ? "walk" : "run")} mode"); break;
+            case Vellichor.Controls.GameAction.Walk:
+                _walkMode = !_walkMode;
+                Vellichor.Controls.ClientSettings.Set("misc.walk_toggle", _walkMode ? "1" : "0");
+                GD.Print($"[move] {(_walkMode ? "walk" : "run")} mode");
+                break;
             case Vellichor.Controls.GameAction.EditHud: _hud?.ToggleHudEdit(); break;
             case Vellichor.Controls.GameAction.Help: _hud?.ToggleHelp(); break;
             case Vellichor.Controls.GameAction.Map: _map?.Toggle(); break;
@@ -2128,39 +3138,70 @@ public partial class Main : Node3D
     }
 
     /// Cast a spell on the current target (or self if none): 0x01A category CastMagic, param = spell id.
-    private void CastSpell(ushort spellId)
+    private void CastSpell(ushort spellId, bool onSelf = false)
     {
         var ws = ActiveState;
-        if (_bridge is null || ws is null) return;
-        uint tid = ws.CurrentTargetId != 0 ? ws.CurrentTargetId : ws.MyId;
-        ushort tidx = ws.MyIndex;
-        if (tid != ws.MyId && ws.Entities.TryGetValue(tid, out var te)) tidx = te.Index;
-        _bridge.SendAction(Vellichor.Net.EntityBridge.ActCastMagic, tid, tidx, spellId);
-        GD.Print($"[action] cast spell {spellId} on 0x{tid:X}");
+        if (ws is null) return;
+        // <me> casts on yourself; otherwise the current target, or yourself when nothing is targeted.
+        CastSpellOn(spellId, !onSelf && ws.CurrentTargetId != 0 ? ws.CurrentTargetId : ws.MyId);
+    }
+
+    /// The entity a retail target token names: <me> and <p0> yourself, <t> the current target, <bt> the
+    /// monster you are fighting (the current target while engaged), <p1> to <p5> party members in roster
+    /// order. Null when the token names nobody (an empty party slot, no target).
+    private uint? ResolveTargetToken(string token)
+    {
+        var ws = ActiveState;
+        if (ws is null) return null;
+        switch (token)
+        {
+            case "<me>" or "<p0>": return ws.MyId;
+            case "<t>": return ws.CurrentTargetId != 0 ? ws.CurrentTargetId : null;
+            case "<bt>": return _engaged && ws.CurrentTargetId != 0 ? ws.CurrentTargetId : null;
+        }
+        if (token.Length == 4 && token.StartsWith("<p") && token[2] is >= '1' and <= '5')
+        {
+            var members = new System.Collections.Generic.List<uint>();
+            foreach (var a in ws.Alliance.ToArray()) if (a.PartyNo == 0 && a.Id != ws.MyId) members.Add(a.Id);
+            // Trusts are not in the server's group table; the member list has them.
+            lock (ws.PartyMembers) foreach (var id in ws.PartyMembers.Keys) if (id != ws.MyId && !members.Contains(id)) members.Add(id);
+            int n = token[2] - '1';
+            return n < members.Count ? members[n] : null;
+        }
+        // A plain name ("/ma "Protect" Shantotto"), as retail takes one: the nearest entity by that name.
+        if (!token.StartsWith('<')) return NearestNamed(ws, token).entity?.Id;
+        return null;
     }
 
     /// Use a job ability (0x01A category JobAbility). Target by the ability's target type: 1=self,
     /// 4=enemy (current target), 2=party/target. Falls back to self when no valid target is set.
-    private void UseAbility(ushort abilityId)
+    private void UseAbility(ushort abilityId, bool onSelf = false)
+    {
+        var ws = ActiveState;
+        if (ws is null) return;
+        bool wantsTarget = !onSelf && (!XiHeadless.Game.Actions.Abilities.TryGetValue((XiHeadless.Game.Ability)abilityId, out var ai) || ai.ValidTarget != 1);
+        UseAbilityOn(abilityId, wantsTarget && ws.CurrentTargetId != 0 && ws.Entities.ContainsKey(ws.CurrentTargetId) ? ws.CurrentTargetId : ws.MyId);
+    }
+
+    /// Use a job ability on a given entity (0x01A category JobAbility).
+    private void UseAbilityOn(ushort abilityId, uint targetId)
     {
         var ws = ActiveState;
         if (_bridge is null || ws is null) return;
-        uint tid = ws.MyId; ushort tidx = ws.MyIndex;
-        bool wantsTarget = !XiHeadless.Game.Actions.Abilities.TryGetValue((XiHeadless.Game.Ability)abilityId, out var ai) || ai.ValidTarget != 1;
-        if (wantsTarget && ws.CurrentTargetId != 0 && ws.Entities.TryGetValue(ws.CurrentTargetId, out var te))
-        { tid = te.Id; tidx = te.Index; }
-        _bridge.SendAction(Vellichor.Net.EntityBridge.ActJobAbility, tid, tidx, abilityId);
+        ushort tidx = targetId == ws.MyId ? ws.MyIndex : ws.Entities.TryGetValue(targetId, out var te) ? te.Index : ws.MyIndex;
+        _bridge.SendAction(Vellichor.Net.EntityBridge.ActJobAbility, targetId, tidx, abilityId);
         ws.AbilityUsedMs[(XiHeadless.Game.Ability)abilityId] = System.Environment.TickCount64; // client-side recast clock
-        GD.Print($"[action] ability {abilityId} on 0x{tid:X}");
+        GD.Print($"[action] ability {abilityId} on 0x{targetId:X}");
     }
 
     /// Use a weapon skill (0x01A category Weaponskill) on the current target. Needs a target + 1000 TP
     /// (the server enforces TP; we require a target here so the WS isn't wasted).
-    private void UseWeaponskill(ushort wsId)
+    private void UseWeaponskill(ushort wsId, uint? targetId = null)
     {
         var ws = ActiveState;
-        if (_bridge is null || ws is null || ws.CurrentTargetId == 0) return;
-        if (!ws.Entities.TryGetValue(ws.CurrentTargetId, out var te)) return;
+        uint tid = targetId ?? ws?.CurrentTargetId ?? 0;
+        if (_bridge is null || ws is null || tid == 0) return;
+        if (!ws.Entities.TryGetValue(tid, out var te)) return;
         _bridge.SendAction(Vellichor.Net.EntityBridge.ActWeaponskill, te.Id, te.Index, wsId);
         GD.Print($"[action] weaponskill {wsId} on {te.Name}");
     }
@@ -2184,10 +3225,50 @@ public partial class Main : Node3D
     {
         var ws = ActiveState;
         if (ws is null) return;
+        // Before the server has sent the inventory and equipment, every slot reads empty, and saving then wrote
+        // an empty set over the real one.
+        // 0x01D (InventoryReady) can come before any item, so an empty inventory also means "not yet".
+        if (!ws.InventoryReady || ws.Inventory.Count == 0)
+        { GD.Print($"[gear] set {n} not saved: equipment not received yet"); return; }
         var items = new ushort[16];
         for (int s = 0; s < 16; s++) items[s] = ws.EquippedItemId(s);
         Vellichor.Controls.GearSets.Save(n, items);
-        GD.Print($"[gear] saved set {n}");
+        GD.Print($"[gear] saved set {n}: {System.Linq.Enumerable.Count(items, i => i != 0)} pieces ({string.Join(",", items)})");
+    }
+
+    // Retail's /equip slot words, to equipment slot ids (0 main ... 15 back).
+    private static readonly System.Collections.Generic.Dictionary<string, int> EquipSlotWords = new(System.StringComparer.OrdinalIgnoreCase)
+    {
+        ["main"] = 0, ["sub"] = 1, ["range"] = 2, ["ranged"] = 2, ["ammo"] = 3, ["head"] = 4, ["body"] = 5,
+        ["hands"] = 6, ["legs"] = 7, ["feet"] = 8, ["neck"] = 9, ["waist"] = 10, ["ear1"] = 11, ["lear"] = 11,
+        ["ear2"] = 12, ["rear"] = 12, ["ring1"] = 13, ["lring"] = 13, ["ring2"] = 14, ["rring"] = 14, ["back"] = 15,
+    };
+    // Bags gear can be worn from: inventory and the wardrobes.
+    private static readonly byte[] EquippableBags = { 0, 8, 10, 11, 12, 13, 14, 15, 16 };
+
+    /// /equip <slot> "<item>": wear the named item from inventory or a wardrobe, the same request the
+    /// Equipment menu sends. Without an item it takes the slot off. Names match the game's (case ignored).
+    private void EquipByName(string args)
+    {
+        int sp = args.IndexOf(' ');
+        string word = sp < 0 ? args : args[..sp];
+        string name = sp < 0 ? "" : args[(sp + 1)..].Trim().Trim('"');
+        if (!EquipSlotWords.TryGetValue(word, out int slot)) { GD.Print($"[equip] unknown slot '{word}'"); return; }
+        if (name.Length == 0) { EquipGear(slot, 0, 0); return; }
+        if (ActiveState is not { } ws) return;
+        System.Collections.Generic.KeyValuePair<(byte container, byte slot), ushort>[] inv;
+        try { inv = System.Linq.Enumerable.ToArray(ws.Inventory); } catch { return; }
+        foreach (byte bag in EquippableBags)
+            foreach (var kv in inv)
+                if (kv.Key.container == bag && kv.Value != 0
+                    && Vellichor.UI.Menus.GameData.ItemName(kv.Value).Equals(name, System.StringComparison.OrdinalIgnoreCase)
+                    && Vellichor.UI.Menus.GameData.CanEquip(kv.Value, slot))
+                {
+                    EquipGear(slot, kv.Key.container, kv.Key.slot);
+                    GD.Print($"[equip] {word} <- {name} (bag {kv.Key.container} slot {kv.Key.slot})");
+                    return;
+                }
+        GD.Print($"[equip] no '{name}' that fits {word} in inventory or wardrobes");
     }
 
     /// Equip every piece of gear set N that can be found in the bags (finds each item id, then equips it).
@@ -2195,21 +3276,19 @@ public partial class Main : Node3D
     {
         var ws = ActiveState;
         if (ws is null || Vellichor.Controls.GearSets.Get(n) is not { } set) return;
-        int equipped = 0;
+        // One 0x051 for the whole set, which is what retail sends: piece by piece, the server can answer
+        // out of order and leave the character half dressed.
+        var pieces = new System.Collections.Generic.List<(byte, byte, byte)>();
         for (int eslot = 0; eslot < 16; eslot++)
         {
             ushort id = set[eslot];
-            if (id == 0 || ws.EquippedItemId(eslot) == id) continue; // empty or already worn
-            (byte c, byte s)? found = null;
-            try
-            {
-                foreach (var kv in ws.Inventory)
-                    if (kv.Value == id && kv.Key.slot != 0) { found = (kv.Key.container, kv.Key.slot); break; }
-            }
-            catch { }
-            if (found is { } loc) { EquipGear(eslot, loc.c, loc.s); equipped++; }
+            if (id == 0) continue;
+            if (ws.EquippedItemId(eslot) == id) continue; // already worn
+            if (ws.FindItem(id) is { } loc) pieces.Add((loc.slot, (byte)eslot, loc.container));
+            else GD.Print($"[gear] set {n}: item {id} for slot {eslot} not found in any bag");
         }
-        GD.Print($"[gear] equip set {n}: {equipped} pieces");
+        if (pieces.Count > 0) _bridge?.EquipSet(pieces.ToArray());
+        GD.Print($"[gear] equip set {n}: {pieces.Count} pieces in one packet");
     }
 
     /// Offline verification of the addon LOADER: scan addons/+plugins/, load each into its own sandbox, and
@@ -2306,6 +3385,94 @@ public partial class Main : Node3D
 
     /// d_msg decoder check (VELLICHOR_DMSGTEST=1). Decodes two real shipped tables and asserts on strings
     /// read out of them, so the container format is verified against the game's own files rather than a spec.
+    /// Diagnosis: VELLICHOR_DMSGDUMP=<file id>:<entry>[,<entry>...] prints each entry's raw (un-XORed)
+    /// payload as hex next to its decoded text, so a control code can be read off a real entry.
+    private void DMsgDump(string spec)
+    {
+        var parts = spec.Split(':');
+        if (parts.Length != 2 || !int.TryParse(parts[0], out int fileId)) { GD.Print("[dmsgdump] usage <file>:<entry>,..."); return; }
+        var raw = _dat?.ReadFileId(fileId);
+        var t = raw is null ? null : Vellichor.Dat.DMsgDecoder.Decode(raw);
+        if (t is null) { GD.Print($"[dmsgdump] file {fileId} is not a d_msg table"); return; }
+        // "<file>:?<text>" finds the entries whose decoded text contains the text instead.
+        var picks = new System.Collections.Generic.List<string>(parts[1].Split(','));
+        if (parts[1].StartsWith('?'))
+        {
+            picks.Clear();
+            for (int k = 0; k < t.Count; k++)
+                if (t.Text(k).Contains(parts[1][1..], System.StringComparison.OrdinalIgnoreCase)) picks.Add(k.ToString());
+        }
+        foreach (var e in picks)
+        {
+            if (!int.TryParse(e, out int i) || i < 0 || i >= t.Count) continue;
+            int a = t.Offsets[i], z = i + 1 < t.Offsets.Length ? t.Offsets[i + 1] : t.Data.Length;
+            var hex = new System.Text.StringBuilder();
+            for (int k = a + 4; k < z; k++) { byte c = t.Data[k]; hex.Append(c is >= 0x20 and < 0x7F ? ((char)c).ToString() : $"<{c:X2}>"); }
+            string head = a + 4 <= t.Data.Length ? $"{t.Data[a]:X2} {t.Data[a + 1]:X2} {t.Data[a + 2]:X2} {t.Data[a + 3]:X2}" : "";
+            GD.Print($"[dmsgdump] {fileId}/{i} [{head}]: {hex}");
+        }
+        GD.Print("[dmsgdump] DONE");
+    }
+
+    /// Diagnosis: VELLICHOR_MODELPROBE=<model id>,... tries candidate file-id bases for a standard (type 0)
+    /// model id and reports which decode as a model, with bone and clip counts.
+    private void ModelProbe(string ids)
+    {
+        foreach (var part in ids.Split(','))
+        {
+            if (!int.TryParse(part, out int id)) continue;
+            foreach (int b in new[] { 1300, 51295, 50295, 51795, 52795 })
+            {
+                string? path = _dat?.ResolveFileId(b + id);
+                string res = "no path";
+                if (path is not null && System.IO.File.Exists(path))
+                {
+                    try
+                    {
+                        var m = Vellichor.Render.CharacterModel.Decode(System.IO.File.ReadAllBytes(path));
+                        res = m is null ? "not a model" : $"model bones={m.BoneCount} clips={m.ClipNames.Count}";
+                    }
+                    catch (System.Exception e) { res = "threw " + e.GetType().Name; }
+                }
+                GD.Print($"[modelprobe] id {id} base {b} -> file {b + id} {path} : {res}");
+            }
+        }
+        GD.Print("[modelprobe] DONE");
+    }
+
+    /// Diagnosis: VELLICHOR_PATHIDS=ROM/258/93.dat,... finds the file id each ROM path resolves from, by
+    /// scanning ids forward (there is no reverse table).
+    private void PathIds(string paths)
+    {
+        var want = new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
+        foreach (var p in paths.Split(',')) want[p.Trim().Replace(".dat", "").Replace(".DAT", "")] = p;
+        for (int id = 0; id < 160000 && want.Count > 0; id++)
+        {
+            var path = _dat?.ResolveFileId(id);
+            if (path is null) continue;
+            int r = path.IndexOf("ROM", System.StringComparison.Ordinal);
+            if (r < 0) continue;
+            string key = path[r..].Replace(".DAT", "").Replace(".dat", "");
+            if (want.Remove(key, out var orig)) GD.Print($"[pathids] {orig} = file {id}");
+        }
+        foreach (var left in want.Values) GD.Print($"[pathids] {left} = not found");
+        GD.Print("[pathids] DONE");
+    }
+
+    /// Diagnosis: VELLICHOR_RAWDUMP=<file id> prints the file's first 32-byte records as text plus a u32.
+    private void RawRecordDump(int fileId)
+    {
+        var raw = _dat?.ReadFileId(fileId);
+        GD.Print($"[rawdump] file {fileId}: {(raw is null ? "missing" : raw.Length + " bytes")}");
+        if (raw is null) return;
+        for (int i = 0; i < System.Math.Min(raw.Length / 32, 40); i++)
+        {
+            var sb = new System.Text.StringBuilder();
+            for (int k = 0; k < 28; k++) { byte c = raw[i * 32 + k]; sb.Append(c is >= 0x20 and < 0x7F ? (char)c : '.'); }
+            GD.Print($"[rawdump] {i,3}: {sb} {System.BitConverter.ToUInt32(raw, i * 32 + 28):X8}");
+        }
+    }
+
     private void DMsgSelfTest()
     {
         int fails = 0;
@@ -2343,6 +3510,58 @@ public partial class Main : Node3D
             Check(found, $"file {fileId} contains '{needle}'");
             Check(withText > t.Count / 2, $"file {fileId} decoded text for {withText}/{t.Count} entries");
         }
+        // The combat table's codes, against the real file: names, article by monster-ness, verb, number,
+        // plural by the number, and a spell named through its slot.
+        if (_dat is not null)
+        {
+            var zd = new Vellichor.Dat.ZoneDialog(_dat);
+            var mobHitsMe = new Vellichor.Dat.DMsgDecoder.Names("Savanna Rarab", "Zenku", true, false);
+            var meHitMob = new Vellichor.Dat.DMsgDecoder.Names("Zenku", "Savanna Rarab", false, true, id => id == 1 ? "Cure" : null);
+            Vellichor.UI.Menus.GameData.Load(ProjectSettings.GlobalizePath("res://data"));   // item names for TypedName
+            var items = new Vellichor.Dat.DMsgDecoder.Names("Zenku", "", false, false, Typed: TypedName, Counted: CountedName);
+            foreach (var (got, want) in new (string?, string)[]
+                     {
+                         (zd.BattleText(1, new[] { 0, 5 }, mobHitsMe), "The Savanna Rarab hits Zenku for 5 points of damage."),
+                         (zd.BattleText(1, new[] { 0, 1 }, meHitMob), "Zenku hits the Savanna Rarab for 1 point of damage."),
+                         (zd.BattleText(15, new[] { 0, 0 }, meHitMob), "Zenku misses the Savanna Rarab."),
+                         (zd.BattleText(7, new[] { 1, 30 }, meHitMob), "Zenku casts Cure.\nThe Savanna Rarab recovers 30 HP."),
+                         (zd.SystemText(7, new[] { 30 }), "Executing logout in 30 seconds.\nCancel healing to remain logged in."),
+                         // Item references in their log forms, from the item DATs.
+                         (zd.SystemText(132, new[] { 572 }, items), "Your moogle plants the bag of herb seeds in the flowerpot."),
+                         (zd.SystemText(39, new[] { 4096 }, items), "You don't have any fire crystals."),
+                         (zd.SystemText(160, new[] { 1, 649 }, items), "You synthesized a bronze ingot."),
+                         (zd.SystemText(160, new[] { 3, 649 }, items), "You synthesized 3 bronze ingots."),
+                         // 7F 85 [sir/madam] addresses the player by gender (Shami, Port Jeuno).
+                         (zd.Text(246, 7332, null, items with { PlayerFemale = false }), "Hello there, sir. I've got a very fine item. Would you like to have a look?"),
+                         (zd.Text(246, 7332, null, items with { PlayerFemale = true }), "Hello there, madam. I've got a very fine item. Would you like to have a look?"),
+                         // 01 09 29 <count> <item>: the noun after a printed count (Shami returning seals).
+                         (zd.Text(246, 6400, new[] { 1126, 2 }, items), "You obtain 2 beastmen's seals!"),
+                         (zd.Text(246, 6400, new[] { 1126, 1 }, items), "You obtain 1 beastmen's seal!"),
+                         // 01 05 33 is a key item (Meriphataud's KEYITEM_OBTAINED, entry 6416 in our DATs).
+                         (zd.Text(119, 6416, new[] { 606 }, items), "Obtained key item: Limit Breaker."),
+                         // A 0x029 line has no category; message 47 names a spell (battle-message-refs.json).
+                         (Vellichor.UI.Menus.GameData.BattleMessageRef.TryGetValue(47, out var ref47) ? ref47.ToString() : "none", "4"),
+                         // Which combat messages print their number: a hit does, "uses <ability>" does not.
+                         (zd.BattleShowsAmount(1) + "/" + zd.BattleShowsAmount(7) + "/" + zd.BattleShowsAmount(100) + "/" + zd.BattleShowsAmount(230), "True/True/False/False"),
+                         // A monster's moves name monster skills (category 7 readies, 11 uses), not weapon skills.
+                         // (43 names it from slot 1, 185 from slot 0; the test entity has no article flag, so no "The".)
+                         (MonsterSkillLine(zd, 43, 7, new[] { 0, 289 }) + " / " + MonsterSkillLine(zd, 185, 11, new[] { 289, 1 }),
+                          "Tiny Mandragora readies Stone Throw. / Tiny Mandragora uses Stone Throw.\nZutu takes 1 point of damage."),
+                         // Weather names in the forecast (Meriphataud 6384); the words are the enum's, unconfirmed.
+                         ((zd.Text(119, 6384, new[] { 6, 6, 14, 14 }, items) ?? "").Contains("rain") ? "names weather" : zd.Text(119, 6384, new[] { 6, 6, 14, 14 }, items) ?? "null", "names weather"),
+                         // 01 05 03 prints the count in front of a 01 09 29 noun.
+                         (zd.Text(119, 6419, new[] { 1126, 2 }, items), "You obtain 2 beastmen's seals!"),
+                         // 01 05 20 names an item inline (Windurst Waters' Deeds of Heroism menu, 16962).
+                         ((zd.Text(238, 16962, null, items) ?? "").Contains("Receive a Cipher: Monberaux.") ? "inline item" : zd.Text(238, 16962, null, items) ?? "null", "inline item"),
+                         // Zones past 255 take the second bank block (85335 + zone): Western Adoulin's bread seller.
+                         (zd.Text(256, 9876, null, items), "Hi there, pioneer!\nWe wouldn't want you going out to the scary jungle on an empty stomach. Stock up on some of our delicious bread for the journey!"),
+                     })
+                Check(got == want, $"combat line '{got}' == '{want}'");
+            // Western Adoulin's event programs (84735 + zone) decode, with the zone-wide actor among them.
+            var adoulin = Vellichor.Dat.EventDat.Decode(_dat.ReadFileId(Vellichor.Dat.EventDat.FileIdFor(256)));
+            Check(adoulin.Count > 10 && adoulin.Exists(b => b.EntityId == Vellichor.Dat.EventDat.ZoneActor),
+                  $"zone 256 event file decodes ({adoulin.Count} blocks)");
+        }
         GD.Print(fails == 0 ? "[dmsgtest] PASS all checks" : $"[dmsgtest] FAIL {fails} check(s)");
         GD.Print("[dmsgtest] DONE");
     }
@@ -2351,16 +3570,122 @@ public partial class Main : Node3D
     private Vellichor.Dat.ZoneDialog? _zoneDialog;
     private System.Collections.Generic.List<ushort>? _buffTestIds;
 
+
+    /// The name behind a d_msg typed reference (01 05 <type> 82 <slot>): status effects, items in their
+    /// four forms, Records of Eminence objectives. Shared by live lines and the offline message test.
+    private static string? TypedName(byte type, int id) => type switch
+    {
+        0x13 => Vellichor.UI.Menus.GameData.StatusName(id),
+        0x14 => Vellichor.UI.Menus.GameData.StatusLogNames.TryGetValue((ushort)id, out var l) ? l : Vellichor.UI.Menus.GameData.StatusName(id),
+        // Item references come in four forms, each the way the log reads in context (the item
+        // DATs carry all of them): 0x23 the display name ("Last item made: Herb Seeds"), 0x26 the log
+        // name alone ("plants the bag of herb seeds"), 0x27 with its article ("You find a bag of herb
+        // seeds"), 0x28 the plural ("You don't have any bags of herb seeds"). 0x26 had no mapping, so
+        // every line using it printed nothing where the item should be.
+        0x23 => Vellichor.UI.Menus.GameData.ItemName((ushort)id),
+        // 0x20 is an item named by id in the message itself (the Deeds of Heroism reward rows and "Receive a
+        // Cipher: Monberaux."), shown by its display name.
+        0x20 => Vellichor.UI.Menus.GameData.ItemName((ushort)id),
+        // 0x04 is always followed by a 01 09 2A group naming the same item with its count, and prints
+        // nothing in the English client; printing it gave "You synthesized Bronze Ingot a bronze ingot."
+        0x04 => "",
+        // The zone dialog banks use their own pair: 0x24 the log name with its article ("You remove a bronze
+        // ingot from the furnace", "a good #, $, and $"), 0x25 the plural ("% have been successfully
+        // synergized", "some good beehive chips"). Read off probe dmsgtypes with VELLICHOR_DMSGTYPE.
+        0x24 => Vellichor.UI.Menus.GameData.ItemLogName((ushort)id, withArticle: true),
+        0x25 => Vellichor.UI.Menus.GameData.ItemLogName((ushort)id, plural: true),
+        0x26 => Vellichor.UI.Menus.GameData.ItemLogName((ushort)id),
+        0x27 => Vellichor.UI.Menus.GameData.ItemLogName((ushort)id, withArticle: true),
+        0x28 => Vellichor.UI.Menus.GameData.ItemLogName((ushort)id, plural: true),
+        0x41 => Vellichor.UI.Menus.GameData.RoeRecords.TryGetValue((ushort)id, out var rn) ? rn : null,
+        // Key items: "Obtained key item: <name>." in every zone bank is 01 05 33 and a slot. 0x35 ("You cannot
+        // carry any more <key items>") and 0x36 ("Possession of <key item> is required") are its plural and
+        // article forms; the key item table has one name each, so all three print it.
+        0x33 or 0x35 or 0x36 => Vellichor.UI.Menus.GameData.KeyItems.TryGetValue((ushort)id, out var kn) ? kn : null,
+        // The number itself, before a 01 09 29 group that prints only the noun: "You obtain 01 05 03 <count>
+        // 01 09 29 ..!" is "You obtain 2 beastmen's seals!".
+        0x03 => id.ToString(),
+        // A title ("The title you need is <title>.").
+        0x12 => Vellichor.UI.Menus.GameData.Titles.TryGetValue((ushort)id, out var tn) ? tn : null,
+        // Weather in the sky-watcher's forecast ("will be <0x17> with occasional <0x17>, a slight chance of
+        // <0x18>"): the server's weather enum, lowercase. The exact wording retail prints is not confirmed.
+        0x17 or 0x18 => System.Enum.IsDefined(typeof(Render.SkyDriver.W), id)
+            ? Vellichor.UI.Menus.MenuNames.Spaced(((Render.SkyDriver.W)id).ToString()).ToLowerInvariant() : null,
+        // An item's log name without its article: the catch in "The <0x30> jumps in your hands" and the rows of
+        // the A.M.A.N. voucher menu. Read from context, not checked against a known answer.
+        0x30 => Vellichor.UI.Menus.GameData.ItemLogName((ushort)id),
+        // Places: the linkshell concierge areas (0x37) and teleport destinations (0x38) name zones.
+        0x37 or 0x38 => Vellichor.Render.ZoneCatalog.NameFor(id),
+        _ => null,
+    };
+
+    /// The two-argument references (01 09 <type>): an item with its count. One is "a bronze ingot" (or
+    /// "an onion sword"), more is "3 bronze ingots", from the item DATs' log names.
+    private static string? CountedName(byte type, int id, int count) => type switch
+    {
+        0x2A => count <= 1 ? Vellichor.UI.Menus.GameData.ItemLogName((ushort)id, withArticle: true)
+                           : $"{count} {Vellichor.UI.Menus.GameData.ItemLogName((ushort)id, plural: true)}",
+        // The zone banks' form: count first, then the item, and only the noun, agreeing with a number the
+        // line prints itself ("You obtain 0A 01 01 09 29 <count> <item>!" is "You obtain 2 beastmen's seals!").
+        0x29 => Vellichor.UI.Menus.GameData.ItemLogName((ushort)count, plural: id != 1),
+        _ => null,
+    };
+
+    /// Who a combat line is about: names as the game prints them (underscores are spaces), whether each is a
+    /// monster (which earns "The "), and the name behind the slot-0 id for this kind of action.
+    private static Vellichor.Dat.DMsgDecoder.Names CombatNames(XiHeadless.Game.WorldState ws, XiHeadless.Game.ZoneMessage m)
+    {
+        (string name, bool mob) Who(uint id)
+        {
+            if (id == ws.MyId) return (ws.MyName ?? "", false);
+            if (ws.Entities.TryGetValue(id, out var e)) return (e.Name.Replace('_', ' '), e.IsMob);
+            if (ws.PartyMembers.TryGetValue(id, out var p)) return (p.Name, false);
+            return ("", false);
+        }
+        var (an, am) = Who(m.Speaker);
+        var (tn, tm) = Who(m.Target);
+        // 0x029 lines carry no category; the message itself says what its action reference names.
+        int refCategory = m.Category != 0 ? m.Category
+            : m.Table == XiHeadless.Game.MessageTable.Battle && Vellichor.UI.Menus.GameData.BattleMessageRef.TryGetValue(m.MessageId, out var rc) ? rc : 0;
+        // A monster or a trust readying a move names a monster skill; only a player's is a weapon skill.
+        bool actorIsPlayer = m.Speaker == ws.MyId || ws.Entities.TryGetValue(m.Speaker, out var actorEnt) && actorEnt.IsPc;
+        System.Func<int, string?> refName = refCategory switch
+        {
+            11 => id => Vellichor.UI.Menus.GameData.MonsterSkillNames.TryGetValue(id, out var ms) ? ms : null,
+            7 when !actorIsPlayer => id => Vellichor.UI.Menus.GameData.MonsterSkillNames.TryGetValue(id, out var ms) ? ms : null,
+            4 or 8 => id => Vellichor.UI.Menus.GameData.Spells.TryGetValue((ushort)id, out var s) ? s : null,
+            5 or 9 => id => Vellichor.UI.Menus.GameData.ItemName((ushort)id),
+            // 3 finishes and 7 readies a weapon skill; 6, 14 and 15 are job abilities, dances and runes.
+            3 or 7 => id => Vellichor.UI.Menus.GameData.WeaponSkillName((ushort)id),
+            6 or 14 or 15 => id => Vellichor.UI.Menus.GameData.AbilityName((ushort)id),
+            _ => _ => null,
+        };
+        System.Func<byte, int, string?> typed = TypedName;
+        byte race = m.Speaker == ws.MyId ? ws.MyLook.Race
+                  : ws.Entities.TryGetValue(m.Speaker, out var se) ? se.Look.Race : (byte)0;
+        return new Vellichor.Dat.DMsgDecoder.Names(an, tn, am, tm, refName, typed, Strings: m.Strings, ActorFemale: FemaleRace(race),
+                                                   PlayerFemale: FemaleRace(ws.MyLook.Race),
+                                                   Counted: CountedName);
+    }
+
+    /// DMSGTEST: a battle line from a monster (a Tiny Mandragora) at Zutu, named through CombatNames.
+    private static string MonsterSkillLine(Vellichor.Dat.ZoneDialog zd, ushort message, int category, int[] values)
+    {
+        var w = new XiHeadless.Game.WorldState { MyId = 1, MyName = "Zutu" };
+        w.Entities[0x1074011] = new XiHeadless.Game.Entity { Id = 0x1074011, Name = "Tiny Mandragora", TypeKnown = true, Allegiance = 0 };
+        var m = new XiHeadless.Game.ZoneMessage(0x1074011, 0x11, message, 0, values, XiHeadless.Game.MessageTable.Battle, 1, category);
+        return zd.BattleText(message, values, CombatNames(w, m)) ?? "null";
+    }
+
+    /// Pronouns and forms of address follow race: Hume, Elvaan and Tarutaru females (2, 4, 6) and Mithra (7).
+    private static bool FemaleRace(byte race) => race is 2 or 4 or 6 or 7;
+
     /// Drain the message-by-number queue and turn each entry into a chat line. The network layer records
     /// the number; the text only exists in the zone's dialog DAT, which lives on this side.
     private void ZoneMessageTick(XiHeadless.Game.WorldState ws)
     {
         if (ws.ZoneMessages.Count == 0) return;
-        if (_zoneDialog is null)
-        {
-            if (_dat is null) { ws.ZoneMessages.Clear(); return; }
-            _zoneDialog = new Vellichor.Dat.ZoneDialog(_dat);
-        }
+        if (ZoneDialogs is null) { ws.ZoneMessages.Clear(); return; }
         while (true)
         {
             XiHeadless.Game.ZoneMessage m;
@@ -2371,19 +3696,60 @@ public partial class Main : Node3D
             }
             string? text = m.Table switch
             {
-                XiHeadless.Game.MessageTable.System => _zoneDialog.SystemText(m.MessageId, m.Params),
-                XiHeadless.Game.MessageTable.Battle => _zoneDialog.BattleText(m.MessageId, m.Params),
-                _ => _zoneDialog.Text(ws.ZoneId, m.MessageId, m.Params),
+                XiHeadless.Game.MessageTable.System => _zoneDialog.SystemText(m.MessageId, m.Params, CombatNames(ws, m)),
+                XiHeadless.Game.MessageTable.Battle => _zoneDialog.BattleText(m.MessageId, m.Params, CombatNames(ws, m)),
+                XiHeadless.Game.MessageTable.Emote => EmoteLine(ws, m),
+                _ => _zoneDialog.Text(ws.ZoneId, m.MessageId, m.Params, CombatNames(ws, m)),
             };
             if (text is null)
             {
                 GD.Print($"[dialog] {m.Table} message {m.MessageId} has no text");
                 continue;
             }
-            string speaker = m.Speaker != 0 && ws.Entities.TryGetValue(m.Speaker, out var e) ? e.Name : "";
-            ws.AddChat(speaker.Length > 0 ? (byte)6 : (byte)0, speaker, text, ws.NowMs);
+            // A line that opens with an item name starts with its article ("a bronze ingot was lost."); the
+            // game capitalises the sentence.
+            if (m.Table is XiHeadless.Game.MessageTable.System or XiHeadless.Game.MessageTable.Zone
+                && text.Length > 0 && char.IsAsciiLetterLower(text[0]))
+                text = char.ToUpperInvariant(text[0]) + text[1..];
+            // Only NPC dialog has a speaker. Combat and system lines name their actor in the text itself, so a
+            // speaker prefix printed it twice ("Zenku: You cannot attack that target.").
+            string speaker = m.Table == XiHeadless.Game.MessageTable.Zone && m.Speaker != 0 && !m.NoName
+                             && ws.Entities.TryGetValue(m.Speaker, out var e) ? e.Name : "";
+            if (m.Table == XiHeadless.Game.MessageTable.Battle)
+            {
+                // Damage Display "Screen" (ui.damage_display 1): a result that landed a number (melee, weapon
+                // skill, magic, ranged, monster skill) shows it over the target only, not in the log too.
+                if (Vellichor.Controls.ClientSettings.GetInt("ui.damage_display", 0) == 1
+                    && m.Category is 1 or 3 or 4 or 6 or 11 && m.Params.Length > 1 && m.Params[1] > 0)
+                    continue;
+                // Retail's battle filters, by who acted: you, a party member, or anyone else. Dropped here, where
+                // the actor is known; the log only keeps the mode.
+                string whoActed = m.Speaker == ws.MyId ? "self" : ws.PartyMembers.ContainsKey(m.Speaker) ? "party" : "other";
+                if (Vellichor.Controls.ClientSettings.GetInt("chat.filter.battle_" + whoActed, 0) == 1) continue;
+                // Experience, limit and capacity points (with their chains), and items found on a defeated enemy,
+                // by their battle-table numbers.
+                if (m.MessageId is 8 or 105 or 253 or 371 or 372 or 718 or 735
+                    && Vellichor.Controls.ClientSettings.GetInt("chat.filter.exp", 0) == 1) continue;
+                if (m.MessageId is 793 or 794 && Vellichor.Controls.ClientSettings.GetInt("chat.filter.item_drops", 0) == 1) continue;
+                // Combat lines print in their retail mode and end with 0x7F 0x31, the marker the game puts
+                // on the lines it generates; Battlemod hides game lines by both.
+                ws.AddChat(Vellichor.UI.Menus.GameData.BattleMode(m.MessageId, m.Target == ws.MyId), "", text + "\u007F" + "1", ws.NowMs);
+                continue;
+            }
+            if (m.Table == XiHeadless.Game.MessageTable.Emote)
+            {
+                ws.AddChat(m.Speaker == ws.MyId ? XiHeadless.Game.ChatModes.OwnEmote : XiHeadless.Game.ChatModes.Emote, "", text, ws.NowMs);
+                continue;
+            }
+            ws.AddChat(speaker.Length > 0 ? XiHeadless.Game.ChatModes.Npc : XiHeadless.Game.ChatModes.Unknown, speaker, text, ws.NowMs);
         }
     }
+
+    /// An emote as the log prints it ("Zenku waves to the Goblin."). The bank's sentence opens with the
+    /// actor code itself, so the caster's name comes from the Names, not from a prefix here; prefixing
+    /// printed it twice. (probe dmsg shows the sentence without names, which is why it looked actorless.)
+    private string? EmoteLine(XiHeadless.Game.WorldState ws, XiHeadless.Game.ZoneMessage m)
+        => _zoneDialog?.EmoteText(m.MessageId, CombatNames(ws, m));
 
     /// End-to-end check of message-by-number (VELLICHOR_DIALOGTEST=1): builds real 0x036 and 0x02A packets,
     /// runs them through the actual parser dispatch, drains them through the actual resolver, and asserts
@@ -2408,6 +3774,8 @@ public partial class Main : Node3D
                      (230, 6471, "another 3 days to perform", true, new[] { 3 }),         // plural, value not 1
                      (230, 6471, "another 1 day to perform", true, new[] { 1 }),          // plural, singular form
                      (230, 6475, "The December 5 Login Campaign", true, new[] { 5, 12 }), // choice by value
+                     // Bit 15 set is the server's "no speaker" flag (GIL_OBTAINED after a quest reward).
+                     (241, 0x8000 + 6551, "Obtained 150 gil", true, new[] { 150 }),
                  })
         {
             var w = new XiHeadless.Game.WorldState { ZoneId = (ushort)zone };
@@ -2435,6 +3803,23 @@ public partial class Main : Node3D
             Check(got.Contains(needle, System.StringComparison.Ordinal),
                   $"zone {zone} message {mes} resolved to '{needle}' (got '{got[..System.Math.Min(60, got.Length)]}')");
         }
+        // 0x027 TALKNUMWORK2 carries numbers and a name (the fishing lines): read with 0x036's layout it lost
+        // both and printed "Caught item#0".
+        {
+            var w = new XiHeadless.Game.WorldState { ZoneId = 238 };
+            Vellichor.UI.Menus.GameData.Load(ProjectSettings.GlobalizePath("res://data"));
+            var pkt = new byte[0x70];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(pkt, 8, 2), (ushort)0x0400);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(pkt, 10, 2), (ushort)(0x8000 + 7094));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(new System.Span<byte>(pkt, 16, 4), 4360);   // Bastore Sardine
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(new System.Span<byte>(pkt, 20, 4), 1);
+            System.Text.Encoding.ASCII.GetBytes("Zenku").CopyTo(pkt, 32);
+            XiHeadless.Game.PacketParsers.Dispatch(0x027, pkt, w);
+            ZoneMessageTick(w);
+            string got = w.ChatLog.Count > 0 ? w.ChatLog[^1].Message : "(nothing)";
+            Check(got.StartsWith("Zenku caught") && got.Contains("sardine") && got.Contains("Zenku regretfully releases"),
+                  $"0x027 fills the name and the item (got '{got.Replace("\n", " / ")}')");
+        }
         // 0x009 MESSAGE and 0x053 SYSTEMMES number into the GLOBAL table, not the zone bank. Between them
         // they are the most common thing the server says to a player (58 and 27 call sites), and neither
         // was rendered at all.
@@ -2456,6 +3841,263 @@ public partial class Main : Node3D
             string got = w.ChatLog.Count > 0 ? w.ChatLog[^1].Message : "(nothing)";
             Check(got.Contains(needle, System.StringComparison.OrdinalIgnoreCase),
                   $"0x{op:X3} message {mes} resolved from the system table (got '{got[..System.Math.Min(60, got.Length)]}')");
+        }
+
+        // Retail's Language Filter: swear words in other players' lines read "????" when it is on.
+        {
+            bool was = Vellichor.Controls.ClientSettings.Transient;
+            Vellichor.Controls.ClientSettings.Transient = true;
+            string before = Vellichor.Controls.ClientSettings.Get("chat.language_filter") ?? "0";
+            Vellichor.Controls.ClientSettings.Set("chat.language_filter", "1");
+            string got = Vellichor.Controls.ChatFilter.Apply("Gorlo : what the fuck was that") ?? "(hidden)";
+            Check(got == "Gorlo : what the ???? was that", $"language filter masks a swear word (got '{got}')");
+            Vellichor.Controls.ClientSettings.Set("chat.language_filter", "0");
+            string off = Vellichor.Controls.ChatFilter.Apply("Gorlo : what the fuck was that") ?? "(hidden)";
+            Check(off.Contains("fuck"), "language filter off leaves the line alone");
+            Vellichor.Controls.ClientSettings.Set("chat.language_filter", before);
+            Vellichor.Controls.ClientSettings.Transient = was;
+        }
+
+        // 0x038 schedulor: "kesu" hides the caster until "deru" shows it again.
+        {
+            var w = new XiHeadless.Game.WorldState { ZoneId = 230 };
+            var pkt = new byte[0x14];
+            ServerPacketHeader(pkt, 0x038);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(pkt, 4, 4), 0x01074068u);
+            System.Text.Encoding.ASCII.GetBytes("kesu").CopyTo(pkt, 12);
+            XiHeadless.Game.PacketParsers.Dispatch(0x038, pkt, w);
+            Check(w.HiddenEntities.ContainsKey(0x01074068u), "0x038 'kesu' hides the entity");
+            System.Text.Encoding.ASCII.GetBytes("deru").CopyTo(pkt, 12);
+            XiHeadless.Game.PacketParsers.Dispatch(0x038, pkt, w);
+            Check(!w.HiddenEntities.ContainsKey(0x01074068u), "0x038 'deru' shows it again");
+            ServerPacketHeader(pkt, 0x039);
+            System.Text.Encoding.ASCII.GetBytes("geys").CopyTo(pkt, 12);
+            XiHeadless.Game.PacketParsers.Dispatch(0x039, pkt, w);
+            Check(w.EntityScheduler.TryGetValue(0x01074068u, out var ms) && ms == "geys", "0x039 records the map scheduler");
+            Check(w.SchedulerRuns.Count == 3, "every scheduler run is queued for the renderer, repeats included");
+            var mpkt = new byte[0x14];
+            ServerPacketHeader(mpkt, 0x03A);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(mpkt, 4, 4), 0x01074068u);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(mpkt, 8, 4), 0x1Eu);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(mpkt, 16, 2), 261);
+            XiHeadless.Game.PacketParsers.Dispatch(0x03A, mpkt, w);
+            Check(w.MagicRuns.TryDequeue(out var mr) && mr.Target == 0x1Eu && mr.File == 261 && mr.Type == 0,
+                  "0x03A queues the spell effect (Warp, 261) for its target");
+            Check(Vellichor.UI.Menus.GameData.SpellEffect.ContainsKey(261), "Warp (261) has a spell effect DAT for 0x03A type 0");
+        }
+
+        // A treasure chest's "open" (the server's OPEN_CRATE_GLOW) is a 0x07 scheduler in the chest's own model DAT
+        // (model 960, file 2260): the lid motion op0 then the open pose op1, and the sparkles of its sub-scheduler
+        // "ef00" from frame 69.
+        if (_dat?.ResolveFileId(Render.EntityModelCache.ModelFileId(960)) is { } chestPath && System.IO.File.Exists(chestPath))
+        {
+            var chest = Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes(chestPath));
+            var open = Vellichor.Dat.EffectDecoder.Scheduled(chest, "open");
+            Check(open is not null && open.Motions.Count == 2 && open.Motions[0].Clip == "op0" && open.Motions[1].Clip == "op1",
+                  $"chest 'open' plays op0 then op1 ({(open is null ? "none" : string.Join(",", open.Motions))})");
+            Check(open is not null && open.Timeline.Count == 6 && open.Timeline.TrueForAll(t => t.Start >= 69 / 60f - 0.001f),
+                  $"chest 'open' runs ef00's six sparkle generators from frame 69 ({open?.Timeline.Count ?? 0})");
+            Check(Vellichor.Dat.EffectDecoder.Scheduled(chest, "nope") is null, "an unknown scheduler name plays nothing");
+        }
+        else Check(false, "chest model DAT (file 2260) resolves");
+
+        // Events run schedulers too (opcode 0x2C): the Mog House moogle's event 884 (Windurst Woods, entity
+        // 17764544) runs its gestures gak0 and others on the moogle, and they are 0x07 schedulers in its own
+        // model DAT (model 82, file 1382) with motions to play.
+        if (_dat is not null)
+        {
+            var evBlocks = Vellichor.Dat.EventDat.Decode(_dat.ReadFileId(Vellichor.Dat.EventDat.FileIdFor(241)));
+            var mog = evBlocks.Find(b => b.EntityId == 17764544u);
+            var ran = new System.Collections.Generic.List<string>();
+            if (mog is not null && mog.EntryFor(884) is var mogEntry and >= 0)
+            {
+                var vm = new Vellichor.Dat.EventVm(mog, mogEntry, Vellichor.Dat.EventDat.OpSizes.Load(ProjectSettings.GlobalizePath("res://data/event-opcodes.json")), new int[96]);
+                for (int turn = 0; turn < 200; turn++)
+                {
+                    var stop = vm.Run();
+                    foreach (var (c, _, n) in vm.Schedulers) if (c == 17764544u) ran.Add(n);
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitAdvance) { vm.Advance(); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitChoice) { vm.Choose(0); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitServer) { vm.ServerReplied(); continue; }
+                    break;
+                }
+            }
+            Check(ran.Contains("gak0"), $"the moogle's event 884 runs scheduler gak0 on the moogle ({string.Join(",", ran)})");
+            // Cutscene camera (opcode 0x46): Rakoh Buuma's event 121 (Windurst Woods, entity 17764368) takes the camera.
+            var rakoh = evBlocks.Find(b => b.EntityId == 17764368u);
+            bool locked = false;
+            if (rakoh is not null && rakoh.EntryFor(121) is var rEntry and >= 0)
+            {
+                var vm2 = new Vellichor.Dat.EventVm(rakoh, rEntry, Vellichor.Dat.EventDat.OpSizes.Load(ProjectSettings.GlobalizePath("res://data/event-opcodes.json")), new int[96]);
+                for (int turn = 0; turn < 200 && !locked; turn++)
+                {
+                    var stop = vm2.Run();
+                    locked |= vm2.CameraLocked;
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitAdvance) { vm2.Advance(); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitChoice) { vm2.Choose(0); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitServer) { vm2.ServerReplied(); continue; }
+                    break;
+                }
+            }
+            Check(locked, "Rakoh Buuma's event 121 takes the camera for its cutscene (0x46 1)");
+            // Opcode 0x53 waits while an entity still plays a scheduler: busy for three asks, then done.
+            var waiter = evBlocks.Find(b => b.EntityId == 17764393u);
+            int asks = 0, waits = 0; string? waitedOn = null; bool finished = false;
+            if (waiter is not null && waiter.EntryFor(942) is var wEntry and >= 0)
+            {
+                var vm3 = new Vellichor.Dat.EventVm(waiter, wEntry, Vellichor.Dat.EventDat.OpSizes.Load(ProjectSettings.GlobalizePath("res://data/event-opcodes.json")), new int[96])
+                { SchedulerBusy = (who, name) => { waitedOn = name; return ++asks <= 3; } };
+                for (int turn = 0; turn < 300; turn++)
+                {
+                    var stop = vm3.Run();
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitScheduler) { waits++; continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitAdvance) { vm3.Advance(); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitChoice) { vm3.Choose(0); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitServer) { vm3.ServerReplied(); continue; }
+                    finished = stop == Vellichor.Dat.EventVm.Stop.Ended;
+                    break;
+                }
+            }
+            Check(waits == 3 && finished, $"event 942 waits on scheduler '{waitedOn}' while it plays, then carries on ({waits} waits, ended {finished})");
+            // Opcode 0x6C fades an entity: event 869 of 17764470 (Windurst Woods) asks for one.
+            var fader = evBlocks.Find(b => b.EntityId == 17764470u);
+            var fades = new System.Collections.Generic.List<(uint, int, int)>();
+            if (fader is not null && fader.EntryFor(869) is var fEntry and >= 0)
+            {
+                var vm4 = new Vellichor.Dat.EventVm(fader, fEntry, Vellichor.Dat.EventDat.OpSizes.Load(ProjectSettings.GlobalizePath("res://data/event-opcodes.json")), new int[96]);
+                for (int turn = 0; turn < 300; turn++)
+                {
+                    var stop = vm4.Run();
+                    fades.AddRange(vm4.Fades);
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitAdvance) { vm4.Advance(); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitChoice) { vm4.Choose(0); continue; }
+                    if (stop == Vellichor.Dat.EventVm.Stop.WaitServer) { vm4.ServerReplied(); continue; }
+                    break;
+                }
+            }
+            Check(fades.Count > 0, $"event 869 fades an entity ({string.Join(", ", fades.ConvertAll(f => $"0x{f.Item1:X} to {f.Item2} over {f.Item3}"))})");
+            var mogDat = _dat.ResolveFileId(Render.EntityModelCache.ModelFileId(82));
+            var gak = mogDat is not null ? Vellichor.Dat.EffectDecoder.Scheduled(Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes(mogDat)), "gak0") : null;
+            Check(gak is not null && gak.Motions.Count > 0, $"the moogle's DAT holds gak0 with motions ({(gak is null ? "none" : string.Join(",", gak.Motions))})");
+            // A map scheduler is the zone's: Dangruf Wadi's geysers (the server's SendEntityVisualPacket 'kkj2') are
+            // in the zone DAT (file 291), not in any entity's.
+            var wadi = _dat.ResolveFileId(ZoneCatalog.FileIdFor(191));
+            var kkj = wadi is not null ? Vellichor.Dat.EffectDecoder.Scheduled(Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes(wadi), textures: false), "kkj2") : null;
+            Check(kkj is not null && kkj.Timeline.Count > 0, $"Dangruf Wadi's map scheduler kkj2 starts generators ({kkj?.Timeline.Count ?? 0})");
+            // Casting: the server's category 8 names the start ("cabk"), a spell's DAT names its finish (Fire, ROM/11/17:
+            // op 0x3C "shbk"), and both are the caster's race DAT's schedulers reaching into the common DAT (file 0).
+            var fireDat = _dat.ResolveFileId(0) is { } c0 && System.IO.File.Exists("corpus/ROM/11/17.DAT")
+                ? Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes("corpus/ROM/11/17.DAT"), textures: false) : null;
+            Check(fireDat?.CasterScheduler == "shbk", $"Fire names its caster scheduler shbk ({fireDat?.CasterScheduler})");
+            var humeDat = System.IO.File.Exists("corpus/ROM/27/82.DAT") ? Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes("corpus/ROM/27/82.DAT"), textures: false) : null;
+            var commonDat = _dat.ResolveFileId(0) is { } c1 ? Vellichor.Dat.EffectDecoder.Decode(System.IO.File.ReadAllBytes(c1), textures: false) : null;
+            if (humeDat is not null && commonDat is not null)
+            {
+                var start = Vellichor.Dat.EffectDecoder.Scheduled(new[] { humeDat, commonDat }, "cabk");
+                var finish = Vellichor.Dat.EffectDecoder.Scheduled(new[] { humeDat, commonDat }, "shbk");
+                Check(start is not null && start.Motions.Exists(m => m.Clip == "mb0"), $"cabk plays mb0 ({(start is null ? "none" : string.Join(",", start.Motions))})");
+                Check(finish is not null && finish.Motions.ConvertAll(m => m.Clip) is [.., "mb1", "mb2"] && finish.Timeline.Count > 0,
+                      $"shbk plays mb1 then mb2 and the common DAT's flash generators ({(finish is null ? "none" : string.Join(",", finish.Motions))}, {finish?.Timeline.Count ?? 0} generator runs)");
+            }
+            else Check(false, "Hume base DAT and common DAT resolve");
+        }
+
+        // A door's 0x00E names its zone element at 0x34 ("_6u1") while the zone's list names the door for the
+        // player ("Door:Arrivals Exit", Port Jeuno 17784914): both are kept.
+        {
+            var w = new XiHeadless.Game.WorldState { ZoneId = 246 };
+            var door = new byte[0x48];
+            ServerPacketHeader(door, 0x00E);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(door, 4, 4), 17784914u);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(door, 8, 2), 0x052);
+            door[0x0A] = 0x08;   // UPDATE_NAME
+            System.Text.Encoding.ASCII.GetBytes("_6u1").CopyTo(door, 0x34);
+            XiHeadless.Game.PacketParsers.Dispatch(0x00E, door, w);
+            Check(w.Entities.TryGetValue(17784914u, out var de) && de.Element == "_6u1" && de.Name == "Door:Arrivals Exit",
+                  $"a door keeps its element and its display name ({de?.Element}, {de?.Name})");
+            // A lift's field is its own element, then the leg's start (whole seconds) and the travel seconds
+            // (entity_update.cpp): the start's non-zero bytes must not run into the element.
+            var lift = new byte[0x48];
+            ServerPacketHeader(lift, 0x00E);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(lift, 4, 4), 16814443u);
+            lift[0x0A] = 0x08;
+            System.Text.Encoding.ASCII.GetBytes("@090").CopyTo(lift, 0x34);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(lift, 0x38, 4), 0x3B9ACA07u);
+            lift[0x3C] = 8;
+            XiHeadless.Game.PacketParsers.Dispatch(0x00E, lift, w);
+            Check(w.Entities.TryGetValue(16814443u, out var le) && le.Element == "@090" && le.TransportTravel == 8,
+                  $"a lift keeps its element past the leg's timestamp, and its travel seconds ({le?.Element}, {le?.TransportTravel})");
+        }
+
+        // The Aht Urhgan active-quests port (0x80) carries the current Assault, ToAU, WoTG and Campaign missions in
+        // Data[4..7]; they are missions, not quests 128 and up.
+        {
+            var w = new XiHeadless.Game.WorldState();
+            var pkt = new byte[0x28];
+            ServerPacketHeader(pkt, 0x056);
+            pkt[4] = 0x05;                                                       // ToAU quests 0 and 2 accepted
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(pkt, 20, 4), 1);   // Assault 1
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(pkt, 24, 4), 3);   // ToAU 3
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(pkt, 36, 2), 0x80);
+            XiHeadless.Game.PacketParsers.Dispatch(0x056, pkt, w);
+            Check(w.CurrentMission.TryGetValue(7, out var am) && am == 1 && Vellichor.UI.Menus.GameData.MissionNames.TryGetValue(7, out var an)
+                  && an.TryGetValue(1, out var aname) && aname == "Leujaoam Cleansing",
+                  "0x056 port 0x80 names the current Assault mission (Leujaoam Cleansing)");
+            Check(w.CurrentMission.TryGetValue(4, out var tm) && tm == 3, "0x056 port 0x80 carries the current ToAU mission");
+            Check(w.QuestLog.TryGetValue(0x80, out var qb) && qb[0] == 0x05 && qb[16] == 0 && qb[20 - 4] == 0,
+                  "the mission words are not read as Aht Urhgan quests");
+        }
+
+        // Action lines: a quoted name ends at its quote, and a plain name after it is the target.
+        Check(ParseActionArg("\"Protect\" Shantotto") == ("Protect", "Shantotto") && ParseActionArg("\"Cure II\" <t>") == ("Cure II", "<t>")
+              && ParseActionArg("Cure <me>") == ("Cure", "<me>") && ParseActionArg("\"Raise\"") == ("Raise", null),
+              "action lines split the name from a token or a plain-name target");
+
+        // No two default key bindings share a key (only the first would ever fire).
+        {
+            var clashes = Vellichor.Controls.KeyBindings.DefaultClashes();
+            Check(clashes.Count == 0, $"default key bindings do not clash ({(clashes.Count == 0 ? "none" : string.Join("; ", clashes))})");
+        }
+
+        // 0x08E: Alter Ego Points and the per-category upgrade table.
+        {
+            var w = new XiHeadless.Game.WorldState { ZoneId = 230 };
+            var pkt = new byte[0x68];
+            ServerPacketHeader(pkt, 0x08E);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(pkt, 4, 2), 37);
+            pkt[8 + 10] = 20;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(pkt, 40 + 10 * 2, 2), 3);
+            XiHeadless.Game.PacketParsers.Dispatch(0x08E, pkt, w);
+            Check(w.AlterEgoKnown && w.AlterEgoPoints == 37 && w.AlterEgoUpgrades[10] == 20 && w.AlterEgoCosts[10] == 3,
+                  "0x08E reads Alter Ego Points 37 and STR level 20, next 3");
+        }
+
+        // 0x030 effect: a synthesis starts, with the crystal's element and the rolled result.
+        {
+            var w = new XiHeadless.Game.WorldState { ZoneId = 230 };
+            var pkt = new byte[0x10];
+            ServerPacketHeader(pkt, 0x030);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(pkt, 4, 4), 0x01074068u);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(new System.Span<byte>(pkt, 10, 2), 0x12);
+            pkt[12] = 1;
+            XiHeadless.Game.PacketParsers.Dispatch(0x030, pkt, w);
+            Check(w.SynthSerial == 1 && w.SynthEntity == 0x01074068u
+                  && Render.EffectFx.SynthElement(w.SynthEffect) == 1, "0x030 records the synth and a fire crystal");
+        }
+
+        // A failed synthesis (0x06F result 1) prints system message 164 for each item in BreakNo.
+        {
+            Vellichor.UI.Menus.GameData.Load(ProjectSettings.GlobalizePath("res://data"));
+            var w = new XiHeadless.Game.WorldState { ZoneId = 230 };
+            var pkt = new byte[0x40];
+            ServerPacketHeader(pkt, 0x06F);
+            pkt[4] = 1;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(pkt, 10, 2), 649);
+            XiHeadless.Game.PacketParsers.Dispatch(0x06F, pkt, w);
+            ZoneMessageTick(w);
+            string got = w.ChatLog.Count > 0 ? w.ChatLog[^1].Message : "(nothing)";
+            Check(got.StartsWith("A bronze ingot was lost", System.StringComparison.Ordinal),
+                  $"failed synth names the lost item (got '{got}')");
         }
 
         // 0x029 and 0x02D number into a THIRD bank, the combat table, and they lay their fields out
@@ -2540,6 +4182,19 @@ public partial class Main : Node3D
             XiHeadless.Game.PacketParsers.Dispatch(0x083, gl, w);
             Check(w.GuildSells.Count == 1, "a shorter guild list replaces the previous one");
 
+            // Over thirty wares: the first packet (Stat 0x40) starts the list, the last (0x81) adds to it.
+            var gb = new byte[248];
+            ServerPacketHeader(gb, 0x085);
+            for (int i = 0; i < 30; i++) System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(gb, 4 + i * 8, 2), (ushort)(1000 + i));
+            gb[244] = 30; gb[245] = 0x40;
+            XiHeadless.Game.PacketParsers.Dispatch(0x085, gb, w);
+            System.Array.Clear(gb, 4, 240);
+            for (int i = 0; i < 2; i++) System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(new System.Span<byte>(gb, 4 + i * 8, 2), (ushort)(2000 + i));
+            gb[244] = 2; gb[245] = 0x81;
+            XiHeadless.Game.PacketParsers.Dispatch(0x085, gb, w);
+            Check(w.GuildBuys.Count == 32 && w.GuildBuys[0].Item1 == 1000 && w.GuildBuys[31].Item1 == 2001,
+                  $"a guild list in two packets keeps both (got {w.GuildBuys.Count})");
+
             var go = new byte[12];
             ServerPacketHeader(go, 0x086);
             go[4] = 2;
@@ -2550,13 +4205,13 @@ public partial class Main : Node3D
         // 0x0E0 GROUP_COMLINK: which linkshell is equipped, and from where.
         {
             var w = new XiHeadless.Game.WorldState();
-            Check(w.EquippedLinkshellNum == 0, "no linkshell is assumed equipped before the server says");
+            Check(!w.LinkshellWornIn(1) && !w.LinkshellWornIn(2), "no linkshell is assumed equipped before the server says");
             var cl = new byte[12];
             ServerPacketHeader(cl, 0x0E0);
             cl[4] = 1; cl[5] = 9; cl[6] = 0;
             XiHeadless.Game.PacketParsers.Dispatch(0x0E0, cl, w);
-            Check(w.EquippedLinkshellNum == 1 && w.EquippedLinkshellSlot == 9 && w.EquippedLinkshellBag == 0,
-                  $"0x0E0 records which pearl is worn (got {w.EquippedLinkshellNum}/{w.EquippedLinkshellSlot})");
+            Check(w.LinkshellWornIn(1) && w.LinkshellWorn[0] == (0, 9) && !w.LinkshellWornIn(2),
+                  $"0x0E0 records which pearl is worn (got {w.LinkshellWorn[0]})");
         }
 
         // 0x0C8 GROUP_TBL, the alliance roster, and 0x110 UNITY. The alliance table is the only place the
@@ -2752,7 +4407,9 @@ public partial class Main : Node3D
             ServerPacketHeader(ls, 0x0CC);
             ls[5] = 1 << 6;                                    // linkshell_index 1, in the top two bits
             System.Text.Encoding.ASCII.GetBytes("Raid at 8, be on time").CopyTo(ls, 8);
-            System.Text.Encoding.ASCII.GetBytes("Nightfall").CopyTo(ls, 160);
+            // The name field is 6-bit encoded, as the server writes it (a live 0x0CC decoded to "BldVX", the
+            // name in the linkshells table).
+            XiHeadless.Game.LinkshellNames.Encode("Nightfall").CopyTo(ls, 160);
             XiHeadless.Game.PacketParsers.Dispatch(0x0CC, ls, w);
             Check(w.LinkshellMessage[1] == "Raid at 8, be on time", $"0x0CC message (got '{w.LinkshellMessage[1]}')");
             Check(w.LinkshellName[1] == "Nightfall", $"0x0CC linkshell name (got '{w.LinkshellName[1]}')");
@@ -2789,7 +4446,7 @@ public partial class Main : Node3D
             Check(w.DboxIn[3].Item == 0, "the box is empty before the server lists it");
             var slotPkt = new byte[0x58];
             ServerPacketHeader(slotPkt, 0x04B);
-            slotPkt[4] = 0x0D; slotPkt[5] = 0; slotPkt[6] = 3;     // command, incoming box, slot 3
+            slotPkt[4] = 0x01; slotPkt[5] = 1; slotPkt[6] = 3;     // Work, incoming box (1), slot 3
             slotPkt[12] = 0x01;                                    // Result: success
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(new System.Span<byte>(slotPkt, 16, 4), 0x07);
             System.Text.Encoding.ASCII.GetBytes("Vaughnn").CopyTo(slotPkt, 20);
@@ -2801,7 +4458,7 @@ public partial class Main : Node3D
 
             var cleared = new byte[0x58];
             ServerPacketHeader(cleared, 0x04B);
-            cleared[4] = 0x0A; cleared[5] = 0; cleared[6] = 3; cleared[12] = 0x01;
+            cleared[4] = 0x0A; cleared[5] = 1; cleared[6] = 3; cleared[12] = 0x01;
             XiHeadless.Game.PacketParsers.Dispatch(0x04B, cleared, w);
             Check(w.DboxIn[3].Item == 0 && w.DboxIn[3].Name == "", "a slot with no item id empties that slot");
         }
@@ -2984,7 +4641,10 @@ public partial class Main : Node3D
             var same = new byte[12];
             ServerPacketHeader(same, 0x01D);
             XiHeadless.Game.PacketParsers.Dispatch(0x01D, same, w);
-            Check(w.InventoryReady, "0x01D marks the inventory listing finished");
+            Check(!w.InventoryReady, "0x01D with State 0 (still loading) does not mark the inventory ready");
+            same[4] = 1;
+            XiHeadless.Game.PacketParsers.Dispatch(0x01D, same, w);
+            Check(w.InventoryReady, "0x01D with State 1 (all loaded) marks the inventory listing finished");
         }
 
         GD.Print(fails == 0 ? "[dialogtest] PASS all checks" : $"[dialogtest] FAIL {fails} check(s)");
@@ -3008,9 +4668,10 @@ public partial class Main : Node3D
         int ok = 0, unmapped = 0, broken = 0;
         foreach (ushort id in ids)
         {
+            string? hit = System.Linq.Enumerable.FirstOrDefault(Vellichor.Dat.StatusIcons.KeysFor(id), sheet.ContainsKey);
+            if (hit is not null) { ok++; GD.Print($"[bufftest] status {id} -> {hit} ({sheet[hit].Id.Trim()})"); continue; }
             string? n = Vellichor.Dat.StatusIcons.IconNameFor(id);
-            if (n is null) { unmapped++; GD.Print($"[bufftest] status {id} is not in the icon table, falls back to its name"); continue; }
-            if (sheet.ContainsKey(n)) { ok++; continue; }
+            if (n is null) { unmapped++; GD.Print($"[bufftest] status {id} has no icon in the status DAT or the table, falls back to its name"); continue; }
             broken++;
             GD.Print($"[bufftest] FAIL status {id} maps to icon '{n}' but that chunk is not in the sheet");
         }
@@ -3164,6 +4825,14 @@ public partial class Main : Node3D
                   $"0x065 warps the self and an entity to the same place (self {selfW}, entity {entW})");
             Check(selfW.IsEqualApprox(new Vector3(-wx, Vellichor.Render.EntityRenderer.YSign * wVert, wHorizZ)),
                   $"0x065 puts the vertical in the middle field (got {selfW})");
+
+            // 0x05B WPOS has the same layout and goes through the same handler: an event that ends by
+            // moving you (0x05C eventendxzy) and the server's setPos both send it, not 0x065.
+            var w5 = new XiHeadless.Game.WorldState { MyId = 0x01000001u };
+            var p5 = Warp(0x01000001u);
+            ServerPacketHeader(p5, 0x05B);
+            XiHeadless.Game.PacketParsers.Dispatch(0x05B, p5, w5);
+            Check(SelfToGodot(w5).IsEqualApprox(selfW), $"0x05B moves us like 0x065 does (got {SelfToGodot(w5)})");
         }
 
         // The full loop, which is the only round trip that means anything: GodotToSelf fills the OUTBOUND
@@ -3458,9 +5127,6 @@ public partial class Main : Node3D
     private static void GearSwapProbe(string gsPath)
     {
         string libs = System.IO.Path.GetFullPath(System.IO.Path.Combine(gsPath, "..", "libs"));
-        // Our own shims come first on the path: `pack` is a native module in Windower and has no Lua file
-        // there, so it has to come from us.
-        string ownLibs = ProjectSettings.GlobalizePath("res://addons/libs");
         GD.Print($"[gsprobe] GearSwap at {gsPath}");
         GD.Print($"[gsprobe] Windower libs at {libs} (exists: {System.IO.Directory.Exists(libs)})");
         try
@@ -3469,22 +5135,12 @@ public partial class Main : Node3D
             using var host = new Vellichor.Addon.AddonHost();
             // Everything GearSwap touches before and during its requires. Kept in Lua so the probe reflects
             // what an addon actually sees rather than what the C# surface happens to expose.
-            string prelude = $@"
-                package.path = [[{ownLibs.Replace("\\", "/")}/?.lua;{libs.Replace("\\", "/")}/?.lua;{gsPath.Replace("\\", "/")}/?.lua;]] .. package.path
-                _addon = {{ name = 'GearSwap', version = '0', author = '', commands = {{}},
-                            path = [[{gsPath.Replace("\\", "/")}/]] }}
-                windower = windower or {{}}
-                windower.addon_path = _addon.path
-                windower.windower_path = [[{gsPath.Replace("\\", "/")}/../../]]
-                windower.file_exists = function(p) local f = io.open(p, 'r'); if f then f:close(); return true end return false end
-                windower.dir_exists = function() return false end
-                windower.create_dir = function() return true end
-                windower.get_dir = function() return {{}} end
+            string prelude = Vellichor.Addon.Windower.WindowerApi.AddonPrelude(gsPath, libs,
+                Vellichor.Addon.AddonLibs.ResolveRes(ProjectSettings.GlobalizePath("res://addons"))) + $@"
                 windower.debug = function() end
                 windower.text = windower.text or {{ create = function() end, delete = function() end }}
                 windower.prim = windower.prim or {{ create = function() end, delete = function() end }}
                 windower.register_event = windower.register_event or function() return 0 end
-                windower.send_command = function() end
                 windower.get_windower_settings = windower.get_windower_settings or function() return {{ ui_x_res = 1920, ui_y_res = 1080 }} end
                 _raw = {{ error = error, print = print, require = require }}
             ";
@@ -3553,10 +5209,11 @@ public partial class Main : Node3D
             int n = loader.LoadAll();
             GD.Print($"[eventtest] loaded {n} addon(s)");
 
-            loader.RaiseEvent("addon command", "ep", "status");
+            int owners = loader.Command(new[] { "ep", "status" });
+            int nobody = loader.Command(new[] { "nobodys", "thing" });
             loader.RaiseEvent("login", "Zenku");
-            loader.RaiseEvent("zone change", "241");
-            loader.RaiseEvent("status change", "1", "0");
+            loader.RaiseEvent("zone change", 241, 240);
+            loader.RaiseEvent("status change", 1, 0);
 
             string? probe = null;
             foreach (var h in loader.Hosts)
@@ -3572,6 +5229,14 @@ public partial class Main : Node3D
             GD.Print(probe.EndsWith("0->1")
                 ? "[eventtest] PASS status change carried both old and new"
                 : "[eventtest] FAIL status change arguments wrong");
+            // Windower's routing: only the owner of the word gets 'addon command', without the word; a word
+            // nobody owns raises 'unhandled command' with every word.
+            string? routed = null;
+            foreach (var h in loader.Hosts)
+                if (h.OwnsCommand("ep")) routed = h.EvalString("return _ep.args .. '|' .. _ep.unhandled");
+            GD.Print(owners == 1 && nobody == 0 && routed == "status|nobodys thing"
+                ? "[eventtest] PASS //ep reaches its owner without the command word; unclaimed raises unhandled command"
+                : $"[eventtest] FAIL command routing: owners={owners} nobody={nobody} routed={routed}");
             XiHeadless.Net.PacketHooks.Clear();
         }
         catch (System.Exception e) { GD.Print($"[eventtest] FAIL exception: {e.GetType().Name}: {e.Message}"); }
@@ -3585,23 +5250,14 @@ public partial class Main : Node3D
     {
         string name = System.IO.Path.GetFileName(addonPath.TrimEnd('/'));
         string libs = System.IO.Path.GetFullPath(System.IO.Path.Combine(addonPath, "..", "libs"));
-        string own = ProjectSettings.GlobalizePath("res://addons/libs");
         GD.Print($"[ashprobe] addon '{name}' at {addonPath}");
         GD.Print($"[ashprobe] Ashita libs at {libs} (exists: {System.IO.Directory.Exists(libs)})");
         try
         {
             XiHeadless.Net.PacketHooks.Clear();
+            XiHeadless.Net.TextHooks.Clear();
             using var host = new Vellichor.Addon.AddonHost();
-            string prelude = $@"
-                package.path = [[{own.Replace("\\", "/")}/?.lua;{libs.Replace("\\", "/")}/?.lua;{addonPath.Replace("\\", "/")}/?.lua;]] .. package.path
-                addon = {{ name = '{name}', author = '', version = '0', desc = '', link = '' }}
-                AshitaCore = AshitaCore or {{}}
-                -- Ashita's constant enums (FrameAnchor, LogLevel, FontDrawFlags, ...) are core globals its
-                -- libraries index directly. Its own annotations file defines them as plain tables with no
-                -- requires and no side effects, so running that is exact where transcribing would risk a
-                -- wrong value.
-                pcall(dofile, [[{libs.Replace("\\", "/")}/annotations/constants.lua]])
-            ";
+            string prelude = Vellichor.Addon.Ashita.AshitaApi.AddonPrelude(addonPath);
             var perr = host.Load(prelude);
             if (perr is not null) { GD.Print($"[ashprobe] FAIL prelude: {perr}"); return; }
             var err = host.Load($"return dofile([[{addonPath.Replace("\\", "/")}/{name}.lua]])");
@@ -3616,6 +5272,15 @@ public partial class Main : Node3D
                     table.sort(names)
                     return #names > 0 and table.concat(names, ', ') or '(none recorded)'");
                 GD.Print($"[ashprobe] registered events: {ev}");
+                // Replay a few lines through the text chains so a handler's behaviour, not just its
+                // registration, shows up here. Repeats are deliberate: stfu acts on the second copy.
+                foreach (var line in new[] { "Equipment changed.", "Equipment changed.", "hello <call1>" })
+                {
+                    var te = XiHeadless.Net.TextHooks.RunIncoming(1, line);
+                    GD.Print($"[ashprobe] text_in '{line}' -> blocked={te.Blocked} '{te.Modified}' mode={te.ModeModified}");
+                }
+                var to = XiHeadless.Net.TextHooks.RunOutgoing(0, "/ts help");
+                GD.Print($"[ashprobe] text_out '/ts help' -> blocked={to.Blocked} '{to.Modified}'");
             }
             else GD.Print($"[ashprobe] stopped at: {err}");
             XiHeadless.Net.PacketHooks.Clear();
@@ -3635,23 +5300,26 @@ public partial class Main : Node3D
             XiHeadless.Net.PacketHooks.Clear();
             using var host = new Vellichor.Addon.AddonHost();
 
-            // Independent bit writer, most significant bit first, matching the reader's convention.
+            // Independent bit writer in the server's order: least significant bit first, each field filling
+            // upward from the lowest unused bit (packBitsBE, despite its name). Written from the server's
+            // layout, not from the reader, so a reader that drifts fails here instead of agreeing with itself.
             var bytes = new System.Collections.Generic.List<byte>();
-            int acc = 0, nbits = 0;
+            int nbits = 0;
             void Put(long v, int n)
             {
-                for (int i = n - 1; i >= 0; i--)
+                for (int i = 0; i < n; i++)
                 {
-                    acc = (acc << 1) | (int)((v >> i) & 1);
-                    if (++nbits == 8) { bytes.Add((byte)acc); acc = 0; nbits = 0; }
+                    if ((nbits >> 3) >= bytes.Count) bytes.Add(0);
+                    if (((v >> i) & 1) != 0) bytes[nbits >> 3] |= (byte)(1 << (nbits & 7));
+                    nbits++;
                 }
             }
-            for (int i = 0; i < 4; i++) bytes.Add(0);        // sub-packet header the reader skips
+            Put(0, 32);                                       // sub-packet header the reader skips
+            Put(0x2A, 8);                                     // work size
             Put(0x0102ABCD, 32);                              // actor
-            Put(2, 6);                                        // target_count
-            Put(0, 4);
+            Put(2, 6); Put(0, 4);                             // target count, res_sum
             Put(4, 4);                                        // category: magic
-            Put(144, 32);                                     // param: Fire
+            Put(144, 32);                                     // cmd_arg: Fire
             Put(1234, 32);                                    // recast
             // target 1: one action
             Put(0x00005150, 32); Put(1, 4);
@@ -3659,13 +5327,14 @@ public partial class Main : Node3D
             Put(250, 17);                                     // damage
             Put(2, 10);                                       // message
             Put(0, 31); Put(0, 1); Put(0, 1);
-            // target 2: one action
+            // target 2: one action, with an added effect
             Put(0x00005151, 32); Put(1, 4);
             Put(0, 3); Put(1, 2); Put(0, 12); Put(0, 5); Put(0, 5);
             Put(75, 17);
             Put(7, 10);
-            Put(0, 31); Put(0, 1); Put(0, 1);
-            while (nbits != 0) Put(0, 1);
+            Put(0, 31);
+            Put(1, 1); Put(0, 6); Put(0, 4); Put(12, 17); Put(163, 10);   // added effect: 12, message 163
+            Put(0, 1);
             var pkt = bytes.ToArray();
 
             host.Load("_pkt = nil");
@@ -3691,7 +5360,12 @@ public partial class Main : Node3D
             Check("a.targets[2].id", "20817", "target 2 id");
             Check("a.targets[2].actions[1].param", "75", "target 2 damage");
             Check("a.targets[2].actions[1].message", "7", "target 2 message");
-            GD.Print(fails == 0 ? "[acttest] PASS all 12 fields" : $"[acttest] FAIL {fails} field(s)");
+            Check("a.size", "42", "work size");
+            Check("a.targets[2].actions[1].has_add_effect", "true", "added effect present");
+            Check("a.targets[2].actions[1].add_effect_param", "12", "added effect value");
+            Check("a.targets[2].actions[1].add_effect_message", "163", "added effect message");
+            Check("a.targets[1].actions[1].has_add_effect", "false", "no added effect on target 1");
+            GD.Print(fails == 0 ? "[acttest] PASS all 17 fields" : $"[acttest] FAIL {fails} field(s)");
             XiHeadless.Net.PacketHooks.Clear();
         }
         catch (System.Exception e) { GD.Print($"[acttest] FAIL exception: {e.GetType().Name}: {e.Message}"); }
@@ -3914,7 +5588,10 @@ public partial class Main : Node3D
                 ? "[loadertest] PASS ping observed incoming (passthrough intact)"
                 : "[loadertest] FAIL ping passthrough");
             loader.Tick(); loader.Tick();
-            var t = loader.Hosts.Count > 0 ? loader.Hosts[0].EvalString("return _ping_ticks..'/'.._ping_pkts") : "no-host";
+            // Ask every host: the load list (scripts/init.txt) puts timestamp before ping, so ping is not Hosts[0].
+            string t = "no host has ping's counters";
+            foreach (var h in loader.Hosts)
+                if (h.EvalString("return _ping_pkts ~= nil and (_ping_ticks..'/'.._ping_pkts) or ''") is { Length: > 0 } got) { t = got; break; }
             GD.Print(t == "2/1" ? "[loadertest] PASS ping prerender=2 pkts=1" : $"[loadertest] FAIL ping counters: {t}");
             XiHeadless.Net.PacketHooks.Clear();
         }
@@ -4072,7 +5749,9 @@ public partial class Main : Node3D
             GD.Print(int.TryParse(st4, out var nkeys) && nkeys >= 40 && st5 == "12"
                 ? $"[addontest] PASS settings surface enumerable ({nkeys} keys, ui.font_size default 12)"
                 : $"[addontest] FAIL settings surface: keys={st4} font={st5}");
-            GD.Print(st1 == "42" && st2 == "42" && st3 == "res-ok"
+            // --headless has no window, so the resolution is 0 there by design; only a real window can be checked.
+            bool headless = DisplayServer.GetName() == "headless";
+            GD.Print(st1 == "42" && st2 == "42" && (st3 == "res-ok" || headless)
                 ? "[addontest] PASS settings API (windower get/set, AshitaCore config, window res)"
                 : $"[addontest] FAIL settings: {st1}/{st2}/{st3}");
             var rs2 = host4.EvalString("local r = require('resources'); return r.abilities[343].name..'/'..r.buffs[40].name");
@@ -4080,9 +5759,232 @@ public partial class Main : Node3D
                 ? "[addontest] PASS res.abilities[343]=Bolster res.buffs[40]=Protect"
                 : $"[addontest] FAIL res abilities/buffs: {rs2}");
             XiHeadless.Net.PacketHooks.Clear();
+            AddonConventionChecks();
         }
         catch (System.Exception e) { GD.Print($"[addontest] FAIL exception: {e.Message}"); }
         GD.Print("[addontest] DONE");
+    }
+
+    /// The hook conventions real addons rely on, written against Windower's and Ashita's behaviour rather than
+    /// ours. The previous check only ever tested rewrites, which is how a block convention that was the
+    /// opposite of Windower's passed. Each case names the addon it comes from.
+    private static void AddonConventionChecks()
+    {
+        void Check(bool ok, string what) => GD.Print(ok ? $"[addontest] PASS {what}" : $"[addontest] FAIL {what}");
+        byte[] Pkt() => new byte[] { 0x01, 0x02, 0x03, 0x04 };
+
+        // Windower: `return true` blocks (Battlemod's incoming chunk handler).
+        XiHeadless.Net.PacketHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load("windower.register_event('incoming chunk', function(id) if id == 0x28 then return true end end)");
+            Check(XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt()) is null, "windower: return true blocks (Battlemod)");
+            Check(XiHeadless.Net.PacketHooks.RunIncoming(0x29, Pkt()) is { Length: 4 }, "windower: returning nothing passes the packet through");
+        }
+        // Windower: returning false must NOT block; Windower treats it as "no change".
+        XiHeadless.Net.PacketHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load("windower.register_event('incoming chunk', function() return false end)");
+            Check(XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt()) is { Length: 4 }, "windower: return false does not block");
+        }
+
+        // Across addons, in load order: A rewrites, B sees the rewrite as `modified` and the wire bytes as
+        // `original`, then blocks; C still runs and sees blocked = true. The packet ends blocked.
+        XiHeadless.Net.PacketHooks.Clear();
+        using var a = new Vellichor.Addon.AddonHost();
+        using var b = new Vellichor.Addon.AddonHost();
+        using var c = new Vellichor.Addon.AddonHost();
+        a.Load("windower.register_event('incoming chunk', function(id, o, m) return string.char(0xAA) .. m:sub(2) end)");
+        b.Load(@"windower.register_event('incoming chunk', function(id, o, m, inj, blk)
+                    _b_orig, _b_mod = o:byte(1), m:byte(1)
+                    return true
+                 end)");
+        c.Load("ashita.events.register('packet_in', 'c', function(e) _c_saw_blocked = e.blocked end)");
+        var chain = XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt());
+        Check(chain is null, "chain: a block from one addon holds after later addons run");
+        Check(b.EvalString("return tostring(_b_orig)..'/'..tostring(_b_mod)") == "1/170",
+              "chain: a later addon sees the wire bytes as original and earlier rewrites as modified");
+        Check(c.EvalString("return tostring(_c_saw_blocked)") == "true",
+              "chain: an Ashita addon after a Windower block still runs and sees e.blocked (mixed frameworks)");
+
+        // Ashita: rewrite through e.data_modified (the old adapter returned e.data and dropped it).
+        XiHeadless.Net.PacketHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load("ashita.events.register('packet_in', 'r', function(e) e.data_modified = string.char(0xBB) .. e.data:sub(2) end)");
+            Check(XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt()) is { } r && r[0] == 0xBB, "ashita: e.data_modified rewrites the packet");
+        }
+        // Ashita: real addons rewrite through e.data_modified_raw with ffi (singlerace, sexchange), and a later
+        // handler sees the change through e.data_modified. ashita.bits reads the game's bit order.
+        XiHeadless.Net.PacketHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load(@"local ffi = require('ffi')
+                     ashita.events.register('packet_in', 'raw', function(e)
+                         local p = ffi.cast('uint8_t*', e.data_modified_raw); p[1] = 0x99 end)
+                     ashita.events.register('packet_in', 'see', function(e)
+                         _saw = e.data_modified:byte(2)
+                         _bits = ashita.bits.unpack_be(e.data_modified_raw, 8, 8)
+                         ashita.bits.pack_be(e.data_modified_raw, 0x5, 0, 4) end)");
+            var r = XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt());
+            Check(r is { } rr && rr[1] == 0x99 && rr[0] == 0x05 && h.EvalString("return _saw .. '/' .. _bits") == "153/153",
+                  "ashita: data_modified_raw rewrites via ffi, later handlers see it, ashita.bits round-trips");
+        }
+        // Ashita: one event object per packet, so a second handler sees the first one's block (tokens).
+        XiHeadless.Net.PacketHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load(@"ashita.events.register('packet_in', 'first', function(e) e.blocked = true end)
+                     ashita.events.register('packet_in', 'second', function(e) _second_saw = e.blocked end)");
+            var r = XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt());
+            Check(r is null && h.EvalString("return tostring(_second_saw)") == "true", "ashita: handlers share one event, a later one sees e.blocked (tokens)");
+        }
+        // Ashita: unregister by alias removes the handler.
+        XiHeadless.Net.PacketHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load(@"ashita.events.register('packet_in', 'gone', function(e) e.blocked = true end)
+                     ashita.events.unregister('packet_in', 'gone')");
+            Check(XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt()) is { Length: 4 }, "ashita: unregister by alias removes the handler");
+        }
+        XiHeadless.Net.PacketHooks.Clear();
+
+        // Text. Windower 'incoming text': a string rewrites, a second return sets the mode (colour), true blocks.
+        XiHeadless.Net.TextHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load(@"windower.register_event('incoming text', function(o, m, mode, mm, blk)
+                        if o:find('spam') then return true end
+                        return '[12:00] ' .. m, 5
+                     end)");
+            var e = XiHeadless.Net.TextHooks.RunIncoming(1, "hello");
+            Check(!e.Blocked && e.Modified == "[12:00] hello" && e.ModeModified == 5, "windower: incoming text rewrites text and colour (timestamp)");
+            Check(XiHeadless.Net.TextHooks.RunIncoming(1, "spam spam").Blocked, "windower: incoming text return true hides the line");
+        }
+        // Windower 'outgoing text': true consumes the line (GearSwap takes /ma before it is sent).
+        XiHeadless.Net.TextHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load("windower.register_event('outgoing text', function(o, m) if m:sub(1,3) == '/ma' then return true end return m .. '!' end)");
+            Check(XiHeadless.Net.TextHooks.RunOutgoing(0, "/ma \"Cure\" <me>").Blocked, "windower: outgoing text return true consumes a command (GearSwap)");
+            Check(XiHeadless.Net.TextHooks.RunOutgoing(0, "hi").Modified == "hi!", "windower: outgoing text string rewrites the line");
+        }
+        // Windower's str:unpack(fmt, byte, bit) returns the values only (GearSwap reads the name with 'z').
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            string? got = h.EvalString(@"require('pack') local a, b, c, d = ('I'):pack(0x04030201):unpack('CCCC')
+                return a .. b .. c .. d .. ' ' .. ('xxZzthenenfen\0rest'):unpack('z', 3) .. ' ' .. ('\5'):unpack('b2', 1, 2)");
+            Check(got == "1234 Zzthenenfen 2", $"windower: data:unpack returns the values only, byte and bit offsets (got '{got}')");
+        }
+        // Ashita: text_in edits one shared event; command consumes before text_out runs.
+        XiHeadless.Net.TextHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load(@"ashita.events.register('text_in', 'a', function(e) e.message_modified = '<' .. e.message_modified .. '>' end)
+                     ashita.events.register('text_in', 'b', function(e) _b_saw = e.message_modified; e.mode_modified = 7 end)
+                     ashita.events.register('command', 'c', function(e) if e.command == '/mine' then e.blocked = true end end)
+                     ashita.events.register('text_out', 'd', function(e) _d_blocked = e.blocked end)");
+            var e = XiHeadless.Net.TextHooks.RunIncoming(1, "x");
+            Check(e.Modified == "<x>" && e.ModeModified == 7 && h.EvalString("return _b_saw") == "<x>",
+                  "ashita: text_in handlers share one event and see earlier edits");
+            Check(XiHeadless.Net.TextHooks.RunOutgoing(0, "/mine").Blocked && h.EvalString("return tostring(_d_blocked)") == "true",
+                  "ashita: command blocked consumes the line and text_out sees it blocked");
+            Check(!XiHeadless.Net.TextHooks.RunOutgoing(0, "/other").Blocked, "ashita: a command no addon owns passes through");
+        }
+        // A disposed host leaves the shared chains. A failed addon load disposes its host while the network
+        // thread keeps running packets, and a hook left behind called into a freed Lua state (live crash).
+        XiHeadless.Net.PacketHooks.Clear();
+        XiHeadless.Net.TextHooks.Clear();
+        new Vellichor.Addon.AddonHost().Dispose();
+        Check(!XiHeadless.Net.PacketHooks.HasIncoming && !XiHeadless.Net.PacketHooks.HasOutgoing
+              && !XiHeadless.Net.TextHooks.HasIncoming && !XiHeadless.Net.TextHooks.HasOutgoing
+              && XiHeadless.Net.PacketHooks.RunIncoming(0x28, Pkt()) is { Length: 4 },
+              "dispose: a disposed addon host leaves no hooks in the packet or text chains");
+        // A host joins the shared chains only after its preludes ran. Joining first let the network thread
+        // call the prelude's own incoming hook while the prelude still ran on this thread (live failure:
+        // "windower prelude failed: attempt to index a boolean value"). Packets fire throughout.
+        {
+            XiHeadless.Net.PacketHooks.Clear();
+            XiHeadless.Net.TextHooks.Clear();
+            using var keep = new Vellichor.Addon.AddonHost();
+            bool stop = false;
+            var net = new System.Threading.Thread(() =>
+            {
+                while (!System.Threading.Volatile.Read(ref stop)) XiHeadless.Net.PacketHooks.RunIncoming(0x0D, Pkt());
+            });
+            net.Start();
+            string? fail = null;
+            for (int i = 0; i < 25 && fail is null; i++)
+            {
+                try { new Vellichor.Addon.AddonHost().Dispose(); }
+                catch (System.Exception ex) { fail = ex.Message; }
+            }
+            System.Threading.Volatile.Write(ref stop, true);
+            net.Join();
+            Check(fail is null, $"race: 25 hosts built while packets fire, every prelude ran ({fail ?? "ok"})");
+        }
+
+        // lua-struct for Ashita: the exact reads its settings library makes on 0x00A, plus a pack round trip.
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            var r = h.EvalString(@"
+                local struct = require('struct')
+                local d = string.char(0,0,0,0, 0x26,0,0,0) .. 'Zenku' .. string.rep('\0', 11)
+                local id, nextpos = struct.unpack('L', d, 5)
+                local nm = struct.unpack('c16', d, 9)
+                local pk = struct.pack('Lffffff', 7, 1.5, -2, 0, 0, 0, 3.25)
+                local a, f1, f2, _, _, _, f6 = struct.unpack('Lffffff', pk)
+                return table.concat({ id, nextpos, (nm:gsub('%z', '')), struct.unpack('b', string.char(0xFF)),
+                    struct.unpack('>H', string.char(0x12, 0x34)), #pk, a, f1, f2, f6 }, ' ')");
+            Check(r == "38 9 Zenku -1 4660 28 7 1.5 -2 3.25", $"struct: lua-struct reads and packs as Ashita's settings lib expects ({r})");
+        }
+
+        // windower.to_shift_jis / from_shift_jis: ASCII unchanged, Japanese two bytes a character, round trip.
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            var r = h.EvalString(@"
+                local j = windower.to_shift_jis('テスト')
+                local col = windower.to_shift_jis(string.char(0x1F, 0xC8) .. 'x')
+                return windower.to_shift_jis('abc') .. ' ' .. #j .. ' ' .. tostring(windower.from_shift_jis(j) == 'テスト')
+                       .. ' ' .. col:byte(2)");
+            Check(r == "abc 6 true 200", $"windower: to_shift_jis/from_shift_jis round trip, colour bytes kept ({r})");
+        }
+
+        // Windower timers: a due task runs on the tick, a later one waits, close cancels, sleep resumes.
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            h.Load(@"_t = ''
+                     coroutine.schedule(function() _t = _t .. 'a'; coroutine.sleep(0); _t = _t .. 'c' end, 0)
+                     coroutine.schedule(function() _t = _t .. 'late' end, 30)
+                     coroutine.schedule(function(x) _n = res.items[4096].name end, 0)
+                     local x = coroutine.schedule(function() _t = _t .. 'cancelled' end, 0)
+                     coroutine.close(x)");
+            h.Tick(); h.Tick();
+            var r = h.EvalString("return _t");
+            Check(r == "ac", $"windower: coroutine.schedule/sleep/close run on the tick ({r})");
+            // A C# primitive called from inside a coroutine must answer on that coroutine's stack (live bug:
+            // Battlemod's scheduled options_load got a number back from get_player).
+            var n = h.EvalString("return tostring(_n)");
+            Check(n == "Fire Crystal", $"lua: a primitive called inside a coroutine returns its own result ({n})");
+        }
+
+        // The chat window shows a Shift-JIS pair as one character (Battlemod's arrow is 0x81 0xA8).
+        var arrow = Vellichor.UI.GameHud.InlineColors("hit \u0081\u00A8 Bee", Colors.White);
+        Check(arrow == "hit \u2192 Bee", $"chat: Shift-JIS pairs render as one character ('{arrow}')");
+
+        // AddChat runs the chain once; an addon printing from inside its hook does not recurse.
+        XiHeadless.Net.TextHooks.Clear();
+        using (var h = new Vellichor.Addon.AddonHost())
+        {
+            var ws = new XiHeadless.Game.WorldState();
+            h.Load("windower.register_event('incoming text', function(o, m) _n = (_n or 0) + 1; if o:find('stfu') then return true end return 'T ' .. m end)");
+            ws.AddChat(1, "A", "hi", 0);
+            ws.AddChat(1, "A", "stfu", 0);
+            Check(ws.ChatLog.Count == 1 && ws.ChatLog[0].Message == "T A : hi",
+                  $"AddChat: the printed line (sender included) passes the text chain, blocked lines never reach the log ('{(ws.ChatLog.Count > 0 ? ws.ChatLog[0].Message : "")}')");
+        }
+        XiHeadless.Net.TextHooks.Clear();
     }
 
     /// Offline verification of the embedded LuaJIT runtime: run a chunk, read a return, confirm ffi + bit
@@ -4163,9 +6065,7 @@ public partial class Main : Node3D
         {
             ushort id = set[eslot];
             if (id == 0) continue;
-            byte c = 0, s = 0;
-            try { foreach (var kv in ws.Inventory) if (kv.Value == id && kv.Key.slot != 0) { c = kv.Key.container; s = kv.Key.slot; break; } }
-            catch { }
+            var (c, s) = ws.FindItem(id) ?? ((byte)0, (byte)0);
             items.Add((eslot, c, s, id));
         }
         _bridge?.SetLockstyle(3, items.ToArray());
@@ -4197,16 +6097,62 @@ public partial class Main : Node3D
         var m = Vellichor.Controls.Macros.Get(palette, slot);
         if (m.Lines.Count == 0) return;
         GD.Print($"[macro] {Vellichor.Controls.Macros.PaletteName(palette)}-{(slot + 1) % 10} '{m.Name}'");
-        foreach (var line in m.Lines) RunMacroLine(line);
+        RunMacroLines(m.Lines, 0);
+    }
+
+    /// Run macro lines from index `from` on. "/wait n" holds the rest for n seconds (retail's macro pause);
+    /// the timer resumes them on the main thread.
+    private void RunMacroLines(System.Collections.Generic.IReadOnlyList<string> lines, int from)
+    {
+        for (int i = from; i < lines.Count; i++)
+        {
+            string l = lines[i].Trim();
+            if (l.StartsWith("/wait", System.StringComparison.OrdinalIgnoreCase))
+            {
+                double secs = double.TryParse(l.Length > 5 ? l[5..].Trim() : "1", System.Globalization.NumberStyles.Float,
+                                              System.Globalization.CultureInfo.InvariantCulture, out var w) ? w : 1;
+                int next = i + 1;
+                GetTree().CreateTimer(System.Math.Clamp(secs, 0, 60)).Timeout += () => RunMacroLines(lines, next);
+                return;
+            }
+            RunMacroLine(l);
+        }
     }
 
     /// Execute one macro command line by routing it to the existing verb layer. Supports the common retail
     /// commands; an unknown command is logged rather than silently dropped.
-    private void RunMacroLine(string line)
+    // Nonzero while the outgoing text chain is running, so a line an addon sends from inside its own hook
+    // runs directly instead of re-entering the chain it came from.
+    private int _typedDepth;
+
+    /// The one entry point for a line of player input: the chat box, a macro, and an addon's chat.input all
+    /// land here. Addons see it first through the outgoing text chain (Ashita 'command' then text_out,
+    /// Windower 'outgoing text'), and can block it or rewrite it before it runs.
+    // A line the next typed submission goes to instead of chat (a search comment, see CaptureNextLine).
+    private System.Action<string>? _captureLine;
+
+    private void RunMacroLine(string line, bool injected = false)
     {
         line = line.Trim();
+        if (!injected && _captureLine is { } take) { _captureLine = null; take(line); return; }
         if (line.Length == 0) return;
+        if (XiHeadless.Net.TextHooks.HasOutgoing && _typedDepth == 0)
+        {
+            _typedDepth++;
+            try
+            {
+                var e = XiHeadless.Net.TextHooks.RunOutgoing(0, line, injected);
+                if (e.Blocked) { GD.Print($"[text] outgoing blocked by addon: {line}"); return; }
+                if (e.Modified != line) GD.Print($"[text] outgoing rewritten: {line} -> {e.Modified}");
+                line = e.Modified.Trim();
+            }
+            finally { _typedDepth--; }
+            if (line.Length == 0) return;
+        }
         if (!line.StartsWith('/')) { _bridge?.SendChat(0, line); return; }   // bare text = say
+        // A leading // is an addon command (//gs c ..., //ts format ...). It has to be caught before the
+        // split below, which would read "//gs" as a command named "/gs".
+        if (line.StartsWith("//")) { AddonCommand(line[2..].Trim()); return; }
         int sp = line.IndexOf(' ');
         string cmd = (sp < 0 ? line[1..] : line[1..sp]).ToLowerInvariant();
         string arg = sp < 0 ? "" : line[(sp + 1)..].Trim().Trim('"');
@@ -4214,28 +6160,307 @@ public partial class Main : Node3D
         {
             case "attack" or "at": ToggleEngage(); break;
             case "check" or "c": CheckTarget(); break;
+            case "target" or "ta": TargetByName(arg); break;
+            case "mount":
+            {
+                // /mount <name>, through the same verb the Mounts menu calls.
+                int mid = -1;
+                foreach (var kv in Vellichor.UI.Menus.GameData.Mounts)
+                    if (string.Equals(kv.Value, arg, System.StringComparison.OrdinalIgnoreCase)) { mid = kv.Key; break; }
+                if (mid >= 0) _menuCtx?.Mount((byte)mid);
+                else GD.Print($"[mount] no mount named '{arg}'");
+                break;
+            }
+            case "dismount": _menuCtx?.Dismount(); break;
+            case "vol": _bridge?.Volunteer(arg); GD.Print($"[vol] '{arg}'"); break;
+            case "dig": _bridge?.ChocoboDig(); GD.Print("[dig] dig"); break;
+            case "jobemote":
+            {
+                // /jobemote <job> (war, mnk, ...): the job emote, through the menu's own verb.
+                byte jid = 0;
+                for (byte j = 1; j <= 22; j++) if (Vellichor.UI.Menus.GameData.Job(j).Equals(arg.Trim(), System.StringComparison.OrdinalIgnoreCase)) jid = j;
+                if (jid > 0) DoJobEmoteCmd(jid); else GD.Print($"[emote] no job '{arg}'");
+                break;
+            }
+            case "fish": StartFishing(); break;
+            case "lsrank":
+            {
+                // /lsrank <name> sack|pearl [2]: the linkshell holder makes a member a sack holder or back
+                // to a pearl (0x077 Kind 1 or 2 for the second shell, ChangeKind 2 pearl-to-sack, 3 back).
+                var lp = arg.Split(' ', System.StringSplitOptions.RemoveEmptyEntries);
+                if (lp.Length >= 2 && lp[1] is "sack" or "pearl")
+                {
+                    byte shell = lp.Length > 2 && lp[2] == "2" ? (byte)2 : (byte)1;
+                    _bridge?.GroupChange(lp[0], shell, lp[1] == "sack" ? (byte)2 : (byte)3);
+                    GD.Print($"[linkshell] {lp[0]} -> {lp[1]} on linkshell {shell}");
+                }
+                else if (ActiveState is { } lws) lws.AddChat(XiHeadless.Game.ChatModes.System, "", "Usage: /lsrank <name> sack|pearl [2]", lws.NowMs);
+                break;
+            }
+            case "lockon": _lockOn = !_lockOn && ActiveState?.CurrentTargetId is > 0; GD.Print($"[camera] lock-on {(_lockOn ? "on" : "off")}"); break;
+            case "chatcolor":
+            {
+                // /chatcolor <category> <RRGGBB|reset>, or /chatcolor reset for every category.
+                var parts = arg.Split(' ', System.StringSplitOptions.RemoveEmptyEntries);
+                var cats = Vellichor.UI.GameHud.KindCategories;
+                string? say = null;
+                if (parts.Length == 1 && parts[0] == "reset")
+                {
+                    foreach (var c in cats) Vellichor.Controls.ClientSettings.Reset("chat.color." + c);
+                    say = "Chat colours reset to their defaults.";
+                }
+                else if (parts.Length == 2 && System.Linq.Enumerable.Contains(cats, parts[0]))
+                {
+                    if (parts[1] == "reset") { Vellichor.Controls.ClientSettings.Reset("chat.color." + parts[0]); say = $"{parts[0]}: default colour."; }
+                    else if (parts[1].TrimStart('#').Length == 6 && Color.HtmlIsValid(parts[1].TrimStart('#')))
+                    { Vellichor.Controls.ClientSettings.Set("chat.color." + parts[0], parts[1].TrimStart('#')); say = $"{parts[0]}: #{parts[1].TrimStart('#')}."; }
+                }
+                say ??= $"Usage: /chatcolor <category> <RRGGBB|reset>, or /chatcolor reset. Categories: {string.Join(", ", cats)}.";
+                if (ActiveState is { } ccws) ccws.AddChat(XiHeadless.Game.ChatModes.System, "", say, ccws.NowMs);
+                break;
+            }
+            case "timestamp":
+            {
+                // /timestamp min | sec | off, or bare to cycle, as retail.
+                int now = Vellichor.Controls.ClientSettings.GetInt("ui.timestamps", 0);
+                int next = arg.Trim().ToLowerInvariant() switch { "min" => 1, "sec" => 2, "off" => 0, _ => (now + 1) % 3 };
+                Vellichor.Controls.ClientSettings.SetInt("ui.timestamps", next);
+                ActiveState?.AddChat(XiHeadless.Game.ChatModes.Unknown, "", next == 0 ? "Timestamps off." : next == 1 ? "Timestamps on (hours and minutes)." : "Timestamps on (with seconds).", ActiveState.NowMs);
+                break;
+            }
+            case "resync": _bridge?.ReadyForEntities(); GD.Print("[entities] asked for every spawn around us"); break;
+            // /translate <word> asks the auto-translate dictionary; language 1 is English both ways.
+            case "translate": _bridge?.Translate(1, 1, arg); GD.Print($"[translate] '{arg}'"); break;
+            case "itemsearch": _bridge?.ItemSearch(1, arg); GD.Print($"[itemsearch] '{arg}'"); break;
+            // Conquest voting. /nominate names a candidate, /propose sends the text of a proposal.
+            // Kind is the channel the proposal goes out on: 1 party, 2 linkshell, 3 linkshell 2, 5 say,
+            // 6 shout. The server rejects anything else outright.
+            case "nominate": _bridge?.SwitchProposal(1, arg); GD.Print($"[conquest] nominate '{arg}'"); break;
+            case "propose": _bridge?.SwitchProposal(5, arg); GD.Print($"[conquest] propose '{arg}'"); break;
+            case "vote": _bridge?.SwitchVote(0, arg); GD.Print($"[conquest] vote '{arg}'"); break;
+            // /partyrequestcmd asks the targeted player to let us into their party.
+            case "partyrequestcmd" or "partyrequest":
+            {
+                var pr = ActiveState;
+                if (pr is not null && pr.CurrentTargetId != 0 && pr.Entities.TryGetValue(pr.CurrentTargetId, out var prt))
+                { _bridge?.PartyRequest(prt.Id, prt.Index, 0); GD.Print($"[party] request to join {prt.Name}"); }
+                else GD.Print("[party] request needs a player targeted");
+                break;
+            }
+            // /servmes fetches the server message (the login notice) and prints it once the chunks land.
+            case "servmes":
+                _bridge?.RequestServerMessage();
+                GetTree().CreateTimer(3.0).Timeout += () => GD.Print(
+                    $"[servmes] {ActiveState?.ServerMessage?.Length ?? 0}/{ActiveState?.ServerMessageTotal} chars: {ActiveState?.ServerMessage}");
+                break;
+            case "groupid":
+                _bridge?.RequestGroupId();
+                // The reply lands a moment later and only reaches WorldState, so read it back out loud.
+                GetTree().CreateTimer(3.0).Timeout += () => GD.Print($"[party] group id {ActiveState?.GroupId}");
+                break;
+            // /assist <thumbsup|warn|mute|unmute> <name>: the mentor assist channel.
+            case "assist":
+            {
+                var aa = arg.Split(' ', 2, System.StringSplitOptions.RemoveEmptyEntries);
+                byte akind = aa.Length > 0 ? aa[0].ToLowerInvariant() switch
+                { "thumbsup" => (byte)0x24, "warn" => (byte)0x25, "mute" => (byte)0x26, "unmute" => (byte)0x27, _ => (byte)0 } : (byte)0;
+                if (akind != 0 && aa.Length == 2) { _bridge?.AssistChannel(akind, aa[1]); GD.Print($"[assist] {aa[0]} {aa[1]}"); }
+                else GD.Print("[assist] usage: /assist thumbsup|warn|mute|unmute <name>");
+                break;
+            }
+            // /worldpass: 1 asks for a pass, 2 confirms it; 3 and 4 are the same paid with gil.
+            case "worldpass":
+            {
+                ushort wp = ushort.TryParse(arg, out var wpv) ? wpv : (ushort)1;
+                _bridge?.WorldPass(wp);
+                GetTree().CreateTimer(3.0).Timeout += () => GD.Print(
+                    $"[worldpass] got '{ActiveState?.WorldPass}' ({ActiveState?.WorldPassesLeft} left, {ActiveState?.WorldPassDaysLeft} days)");
+                break;
+            }
             case "heal": _bridge?.SendRest(); break;
             case "sit": SitCmd(); break;
             case "follow": ToggleFollow(); break;
             case "ra" or "shoot": RangedAttack(); break;
             case "emote": if (byte.TryParse(arg, out var em)) DoEmoteCmd(em); break;
             case "equipset": if (int.TryParse(arg, out var es)) EquipGearSetCmd(es); break;
+            case "blacklist":
+            {
+                // /blacklist add <name> | /blacklist delete <name>
+                var bl = arg.Split(' ', 2, System.StringSplitOptions.RemoveEmptyEntries);
+                if (bl.Length == 2 && bl[0].ToLowerInvariant() is "add" or "delete" or "remove")
+                    _bridge?.EditBlacklist(bl[1], bl[0].ToLowerInvariant() == "add");
+                else GD.Print($"[blacklist] usage: /blacklist add|delete <name>");
+                break;
+            }
+            case "random": _bridge?.RollDice(uint.TryParse(arg, out var dice) ? dice : 0); break;
+            case "sitchair":
+                // /sitchair [n] sits (0 the plain chair), /sitchair off stands.
+                if (arg.Equals("off", System.StringComparison.OrdinalIgnoreCase)) _bridge?.SitChair(2, 0);
+                else _bridge?.SitChair(1, uint.TryParse(arg, out var chair) ? chair : 0);
+                break;
+            case "jump": if (ActiveState is { } jws) _bridge?.Jump(jws.MyId, jws.MyIndex); break;
+            case "jobmasterdisp": _bridge?.MasteryDisplay(!arg.Equals("off", System.StringComparison.OrdinalIgnoreCase)); break;
+            case "logout" or "shutdown": RequestQuit($"/{cmd}"); break;
+            case "callforhelp":
+                // Asks others to help with the monster you are fighting (0x01A category 0x05).
+                if (ActiveState is { CurrentTargetId: not 0 } cws && cws.Entities.TryGetValue(cws.CurrentTargetId, out var cte))
+                    _bridge?.SendAction(0x05, cte.Id, cte.Index, 0);
+                break;
+            case "blockaid":
+                // /blockaid on|off|toggle (0x01A category 0x18, StatusId 1 / 0 / 2).
+                if (ActiveState is { } bws)
+                    _bridge?.SendAction(0x18, bws.MyId, bws.MyIndex,
+                        arg.Equals("on", System.StringComparison.OrdinalIgnoreCase) ? 1u : arg.Equals("off", System.StringComparison.OrdinalIgnoreCase) ? 0u : 2u);
+                break;
+            case "screenshot":
+            {
+                // Saved under the user data folder, one file per shot, and announced in the log.
+                string dir = ProjectSettings.GlobalizePath("user://screenshots");
+                System.IO.Directory.CreateDirectory(dir);
+                string file = System.IO.Path.Combine(dir, $"vellichor-{System.DateTime.Now:yyyyMMdd-HHmmss}.png");
+                GetViewport().GetTexture().GetImage().SavePng(file);
+                if (ActiveState is { } shws) shws.AddChat(XiHeadless.Game.ChatModes.System, "", $"Screenshot saved: {file}", shws.NowMs);
+                break;
+            }
+            case "clock" when arg.Equals("on", System.StringComparison.OrdinalIgnoreCase) || arg.Equals("off", System.StringComparison.OrdinalIgnoreCase):
+                if (_hud is not null) _hud.ShowClock = arg.Equals("on", System.StringComparison.OrdinalIgnoreCase);
+                break;
+            case "clock":
+                if (ActiveState is { } ck && ck.GameTimeKnown)
+                {
+                    long d = ck.VanaDaysTotal;
+                    int pct = ck.MoonPercent;
+                    string dir = ck.MoonDirection switch { 1 => "Waning", 2 => "Waxing", _ => "" };
+                    string phase = pct >= 90 ? "Full Moon" : pct >= 60 ? $"{dir} Gibbous" : pct >= 40 ? (ck.MoonDirection == 2 ? "First Quarter" : "Last Quarter")
+                                 : pct >= 10 ? $"{dir} Crescent" : "New Moon";
+                    // Our wording: retail's /clock lines have not been found in the message tables.
+                    ck.AddChat(XiHeadless.Game.ChatModes.System, "",
+                        $"Vana'diel: {XiHeadless.Game.WorldState.VanaDayNames[ck.VanaDay]}, {d / 360}/{d % 360 / 30 + 1:00}/{d % 30 + 1:00} " +
+                        $"{ck.VanaHour:00}:{ck.VanaMinute:00}, {phase} ({pct}%)", ck.NowMs);
+                    ck.AddChat(XiHeadless.Game.ChatModes.System, "", $"Earth: {System.DateTime.Now:yyyy/MM/dd HH:mm:ss}", ck.NowMs);
+                }
+                break;
+            case "playtime":
+                if (ActiveState is { } pt && pt.PlayTimeAtMs != 0)
+                {
+                    long total = pt.PlayTimeSeconds + (pt.NowMs - pt.PlayTimeAtMs) / 1000;
+                    // Our wording: retail's line has not been found in the message tables yet.
+                    pt.AddChat(XiHeadless.Game.ChatModes.System, "",
+                        $"Total play time: {total / 86400} days, {total / 3600 % 24} hours, {total / 60 % 60} minutes.", pt.NowMs);
+                }
+                break;
+            case "equip": EquipByName(sp < 0 ? "" : line[(sp + 1)..].Trim()); break;
+            case "seekparty": ToggleConfigFlag(XiHeadless.Game.PlayerConfig.SeekParty); break;
+            case "anon": ToggleConfigFlag(XiHeadless.Game.PlayerConfig.Anonymous); break;
+            case "away": ToggleConfigFlag(XiHeadless.Game.PlayerConfig.Away); break;
+            case "online": _bridge?.SetConfigFlag(XiHeadless.Game.PlayerConfig.Away, false); break;
+            case "autogroup": ToggleConfigFlag(XiHeadless.Game.PlayerConfig.AutoGroup); break;
+            case "autotarget": ToggleConfigFlag(XiHeadless.Game.PlayerConfig.AutoTargetOff); break;
+            case "displayhead": ToggleConfigFlag(XiHeadless.Game.PlayerConfig.HideHeadgear); break;
+            case "pcmd" or "acmd":
+            {
+                // /pcmd leave | breakup | kick <name> | leader <name> | looter <name> | lottery | levelsync [<name>|off],
+                // and leave/breakup/kick/leader under /acmd for the alliance.
+                byte kind = cmd == "acmd" ? (byte)5 : (byte)0;
+                var parts = arg.Split(' ', 2, System.StringSplitOptions.RemoveEmptyEntries);
+                string sub = parts.Length > 0 ? parts[0].ToLowerInvariant() : "";
+                string who = parts.Length > 1 ? parts[1].Trim() : (ActiveState?.MyName ?? "");
+                if (sub == "leader" && parts.Length > 1) _bridge?.GroupChange(who, kind, kind == 5 ? (byte)1 : (byte)0);
+                else if (sub == "looter" && kind == 0) _bridge?.GroupChange(who, 0, 4);
+                else if (sub == "lottery" && kind == 0) _bridge?.GroupChange(who, 0, 5);
+                else if (sub == "levelsync" && kind == 0)
+                {
+                    bool off = who.Equals("off", System.StringComparison.OrdinalIgnoreCase);
+                    _bridge?.GroupChange(off ? (ActiveState?.MyName ?? "") : who, 0, off ? (byte)7 : (byte)6);
+                }
+                else if (sub == "leave" && kind == 0) _bridge?.LeaveParty();
+                else if (sub == "breakup") _bridge?.DisbandParty(kind);
+                else if (sub == "kick" && parts.Length > 1) _bridge?.KickMember(parts[1], kind);
+                else if (sub == "add" && kind == 0) InvitePartyTarget();
+                else GD.Print($"[party] unknown /{cmd} '{arg}'");
+                break;
+            }
+            case "map": _map?.Toggle(); break;
+            case "mission": if (_menuCtx is not null) _menus?.Open(new Vellichor.UI.Menus.MissionsMenu(_menuCtx)); break;
+            case "submap":
+                // /submap <n>: tell the server which floor we are on. The client has no floor picker yet.
+                if (ushort.TryParse(arg, out var sm)) { _bridge?.ChangeSubMap(sm); GD.Print($"[zone] sub-map {sm}"); }
+                else if (ActiveState is { } sws) GD.Print($"[zone] sub-map is {sws.SubMap}");
+                break;
+            case "mappin":
+                if (arg.Equals("clear", System.StringComparison.OrdinalIgnoreCase)) _map?.ClearPins();
+                else _map?.PinHere();
+                break;
+            case "recycle":
+                // The last ten things you discarded (container 17). The server empties it at login.
+                if (_menuCtx is not null) _menus?.Open(new Vellichor.UI.Menus.ItemsMenu(_menuCtx, 17));
+                break;
+            case "quest": if (_menuCtx is not null) _menus?.Open(new Vellichor.UI.Menus.QuestsMenu(_menuCtx)); break;
+            case "rmap": if (_menuCtx is not null) _menus?.Open(new Vellichor.UI.Menus.ConquestMenu(_menuCtx)); break;
             case "lockstyle": if (int.TryParse(arg, out var ls)) LockstyleSetCmd(ls); break;
-            case "ma" or "magic": { if (FindSpell(arg) is { } sid) CastSpell(sid); break; }
-            case "ja" or "jobability": { if (FindAbility(arg) is { } aid) UseAbility(aid); break; }
-            case "ws" or "weaponskill": { if (FindAbility(arg) is { } wid) UseWeaponskill(wid); break; }
-            case "item" or "use": { if (FindItem(arg) is { } iid) UseItem(iid); break; }
+            case "ma" or "magic":
+            {
+                var (n, tok) = ParseActionArg(sp < 0 ? "" : line[(sp + 1)..]);
+                if (FindSpell(n) is not { } sid) GD.Print($"[action] no spell named '{n}'");
+                else if (tok is null) CastSpell(sid);
+                // <st>, <stpc> and <stnpc> pick the target with the sub-target cursor.
+                else if (OpenSubTarget(n, tok, t => CastSpellOn(sid, t))) { }
+                else if (ResolveTargetToken(tok) is { } mtid) CastSpellOn(sid, mtid);
+                else GD.Print($"[action] {tok} names nobody");
+                break;
+            }
+            case "ja" or "jobability":
+            {
+                var (n, tok) = ParseActionArg(sp < 0 ? "" : line[(sp + 1)..]);
+                if (FindAbility(n) is not { } aid) GD.Print($"[action] no ability named '{n}'");
+                else if (tok is null) UseAbility(aid);
+                else if (OpenSubTarget(n, tok, t => UseAbilityOn(aid, t))) { }
+                else if (ResolveTargetToken(tok) is { } atid) UseAbilityOn(aid, atid);
+                else GD.Print($"[action] {tok} names nobody");
+                break;
+            }
+            case "ws" or "weaponskill":
+            {
+                var (n, wtok) = ParseActionArg(sp < 0 ? "" : line[(sp + 1)..]);
+                if (FindWeaponSkill(n) is not { } wid) GD.Print($"[action] no weapon skill named '{n}'");
+                else if (wtok is null) UseWeaponskill(wid);
+                else if (OpenSubTarget(n, wtok, t => UseWeaponskill(wid, t))) { }
+                else if (ResolveTargetToken(wtok) is { } wtid) UseWeaponskill(wid, wtid);
+                else GD.Print($"[action] {wtok} names nobody");
+                break;
+            }
+            case "item" or "use":
+            {
+                var (n, _) = ParseActionArg(sp < 0 ? "" : line[(sp + 1)..]);
+                if (FindItem(n) is { } iid) UseItem(iid);
+                else GD.Print($"[action] no item named '{n}'");
+                break;
+            }
             case "echo": if (ActiveState is { } es2) es2.AddChat(0, "", arg, es2.NowMs); break;
             case "say" or "s": _bridge?.SendChat(0, arg); break;
             case "p" or "party": _bridge?.SendChat(4, arg); break;
             case "sh" or "shout": _bridge?.SendChat(1, arg); break;
             case "l" or "linkshell": _bridge?.SendChat(5, arg); break;
+            case "l2" or "linkshell2": _bridge?.SendChat(27, arg); break;
+            case "y" or "yell": _bridge?.SendChat(26, arg); break;
+            // Free-text emote ("/em waves a test" prints "Zzthenenfen waves a test" to everyone in range).
+            case "em": _bridge?.SendChat(8, arg); break;
+            case "unity" or "u": _bridge?.SendChat(33, arg); break;
+            case "tell" or "t":
+            {
+                // The recipient is the first word; the message keeps its quotes, since those are text.
+                string rest = sp < 0 ? "" : line[(sp + 1)..].Trim();
+                int nsp = rest.IndexOf(' ');
+                if (nsp > 0) _bridge?.SendTell(rest[..nsp], rest[(nsp + 1)..]);
+                break;
+            }
             case "sea" or "search": SearchCmd(arg); break;
-            // A leading // in FFXI is an addon command. Route it to every loaded addon's 'addon command'
-            // handler, which is how //gs, //send and the rest reach the addon that owns them.
-            case "/": AddonCommand(arg); break;
             case "who": SearchCmd(""); break;
-            default: GD.Print($"[macro] unknown command '/{cmd}'"); break;
+            default:
+                // Retail's emote commands: "/wave", "/bow" and the rest, at the current target if there is one.
+                if (Vellichor.UI.Menus.GameData.EmoteId(cmd) is { } emote) DoEmoteCmd(emote);
+                else GD.Print($"[macro] unknown command '/{cmd}'");
+                break;
         }
     }
 
@@ -4268,15 +6493,16 @@ public partial class Main : Node3D
 
     /// /sea and /who. A bare "/who" or "/sea" lists everyone online; "/sea Name" filters by name; the
     /// filter menu covers job, level, race and nation.
-    /// Dispatch an addon command. The first word names the addon's command (gs, send, ...) and the rest are
-    /// its arguments, which is exactly the split Windower does before calling 'addon command'.
+    /// Dispatch an addon command (the text after //). The first word names the command (gs, ts, ...); the
+    /// addon that lists it in _addon.commands gets 'addon command' with the rest as its arguments, and a
+    /// word no addon claims raises 'unhandled command' with every word, as Windower does.
     private void AddonCommand(string line)
     {
-        if (_addons is null) { GD.Print("[addon] no addons loaded (set VELLICHOR_ADDONS=1)"); return; }
+        if (_addons is null) { GD.Print("[addon] no addons loaded (addons are turned off in settings)"); return; }
         var parts = line.Split(' ', System.StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return;
-        _addons.RaiseEvent("addon command", parts);
-        GD.Print($"[addon] command '{string.Join(' ', parts)}' dispatched");
+        int owners = _addons.Command(parts);
+        GD.Print(owners > 0 ? $"[addon] command '{line}' -> {owners} addon(s)" : $"[addon] command '{line}' unhandled");
     }
 
     // Last values seen, so an event fires on a change rather than every frame.
@@ -4297,12 +6523,12 @@ public partial class Main : Node3D
         }
         if (ws.ZoneId != _lastAddonZone)
         {
-            if (_lastAddonZone >= 0) _addons.RaiseEvent("zone change", ws.ZoneId.ToString());
+            if (_lastAddonZone >= 0) _addons.RaiseEvent("zone change", (int)ws.ZoneId, _lastAddonZone);   // Windower: new id, old id
             _lastAddonZone = ws.ZoneId;
         }
         if (ws.ServerStatus != _lastAddonStatus)
         {
-            if (_lastAddonStatus != 255) _addons.RaiseEvent("status change", ws.ServerStatus.ToString(), _lastAddonStatus.ToString());
+            if (_lastAddonStatus != 255) _addons.RaiseEvent("status change", (int)ws.ServerStatus, (int)_lastAddonStatus);
             _lastAddonStatus = ws.ServerStatus;
         }
     }
@@ -4310,8 +6536,11 @@ public partial class Main : Node3D
     private void SearchCmd(string arg)
     {
         var q = new Vellichor.Net.SearchClient.Query();
+        bool allAreas = false;
         foreach (string tok in arg.Split(' ', System.StringSplitOptions.RemoveEmptyEntries))
         {
+            // Retail: /sea searches the area you are in, /sea all every area.
+            if (tok.Equals("all", System.StringComparison.OrdinalIgnoreCase)) { allAreas = true; continue; }
             if (byte.TryParse(tok, out var lvl) && lvl is >= 1 and <= 99)
             {
                 if (q.MinLevel is null) q.MinLevel = lvl; else q.MaxLevel = lvl;
@@ -4325,6 +6554,7 @@ public partial class Main : Node3D
             q.Name ??= tok;
         }
         if (q.MinLevel is not null && q.MaxLevel is null) q.MaxLevel = q.MinLevel;
+        if (!allAreas && ActiveState is { ZoneId: > 0 } sws) q.Areas = new[] { sws.ZoneId };
         StartSearch(q);
     }
 
@@ -4350,9 +6580,9 @@ public partial class Main : Node3D
                 var st = ActiveState;
                 if (st is not null)
                 {
-                    st.AddChat(0, "", $"Search: {found.Count} player(s) found.", st.NowMs);
+                    st.AddChat(XiHeadless.Game.ChatModes.System, "", $"Search: {found.Count} player(s) found.", st.NowMs);
                     foreach (var r in found)
-                        st.AddChat(0, "", $"  {r.Name} {Vellichor.UI.Menus.GameData.Job(r.MainJob)}{r.MainLvl} " +
+                        st.AddChat(XiHeadless.Game.ChatModes.System, "", $"  {r.Name} {Vellichor.UI.Menus.GameData.Job(r.MainJob)}{r.MainLvl} " +
                                           $"({Vellichor.Render.ZoneCatalog.NameFor(r.Zone) ?? $"zone {r.Zone}"})", st.NowMs);
                 }
             }
@@ -4362,6 +6592,23 @@ public partial class Main : Node3D
     }
 
     // Name -> id lookups for macro commands (case-insensitive, exact name match).
+    /// Split a macro action's text into the name and the target token, the way retail macros write them:
+    /// `"Cure" <me>`, `"Cure II" <t>`, `Cure <me>`, or just `Cure`. The token comes back lower-cased.
+    private static (string name, string? target) ParseActionArg(string rest)
+    {
+        rest = rest.Trim();
+        // A quoted name ends at its closing quote; whatever follows is the target, a <token> or a name.
+        if (rest.StartsWith('"') && rest.IndexOf('"', 1) is var close and > 0)
+        {
+            string after = rest[(close + 1)..].Trim();
+            return (rest[1..close].Trim(), after.Length == 0 ? null : after.StartsWith('<') ? after.ToLowerInvariant() : after);
+        }
+        string? target = null;
+        int lt = rest.LastIndexOf('<');
+        if (lt >= 0 && rest.EndsWith('>')) { target = rest[lt..].ToLowerInvariant(); rest = rest[..lt].Trim(); }
+        return (rest.Trim('"').Trim(), target);
+    }
+
     private static ushort? FindSpell(string name)
     {
         foreach (var kv in Vellichor.UI.Menus.GameData.Spells)
@@ -4373,6 +6620,18 @@ public partial class Main : Node3D
         foreach (var kv in XiHeadless.Game.Actions.Abilities)
             if (string.Equals(Vellichor.UI.Menus.GameData.AbilityName((ushort)kv.Value.Ability), name, System.StringComparison.OrdinalIgnoreCase))
                 return (ushort)kv.Value.Ability;
+        return null;
+    }
+    /// A weapon skill by the name the Weapon Skills menu shows ("Raging Axe"). Weapon skills are their own
+    /// table (Actions.Ws), so looking them up among the job abilities, as /ws used to, never found one.
+    private static ushort? FindWeaponSkill(string name)
+    {
+        foreach (var kv in XiHeadless.Game.Actions.Ws)
+        {
+            ushort id = (ushort)kv.Value.Ws;
+            if (string.Equals(Vellichor.UI.Menus.MenuNames.Ability(id, kv.Value.Ws.ToString()), name, System.StringComparison.OrdinalIgnoreCase))
+                return id;
+        }
         return null;
     }
     private static ushort? FindItem(string name)
@@ -4473,8 +6732,11 @@ public partial class Main : Node3D
         Vellichor.UI.Menus.MenuPanel panel = name.ToLowerInvariant() switch
         {
             "magic" => new Vellichor.UI.Menus.MagicMenu(ctx),
-            "subtarget" => new Vellichor.UI.Menus.SubTargetMenu(ctx, 1, "Cure"),
+            "whitemagic" => new Vellichor.UI.Menus.MagicMenu(ctx, 6, "White Magic"),
+            "subtarget" => new Vellichor.UI.Menus.SubTargetMenu(ctx, "Cure", t => ctx.CastSpellOn(1, t), Vellichor.UI.Menus.SubTargetMenu.Scope.All),
             "abilities" => new Vellichor.UI.Menus.AbilitiesMenu(ctx),
+            "traits" => new Vellichor.UI.Menus.JobTraitsMenu(ctx),
+            "petcommand" => new Vellichor.UI.Menus.PetCommandMenu(ctx),
             "weaponskills" or "ws" => new Vellichor.UI.Menus.WeaponSkillsMenu(ctx),
             "items" => new Vellichor.UI.Menus.ItemsMenu(ctx),
             "bags" => new Vellichor.UI.Menus.ContainersMenu(ctx),
@@ -4482,7 +6744,19 @@ public partial class Main : Node3D
             "gearsets" => new Vellichor.UI.Menus.GearSetsMenu(ctx),
             "party" => new Vellichor.UI.Menus.PartyMenu(ctx),
             "emotes" => new Vellichor.UI.Menus.EmotesMenu(ctx),
+            "blacklist" => new Vellichor.UI.Menus.BlacklistMenu(ctx),
+            "quests" => new Vellichor.UI.Menus.QuestsMenu(ctx),
+            "recipes" => new Vellichor.UI.Menus.RecipesMenu(ctx),
+            "missions" => new Vellichor.UI.Menus.MissionsMenu(ctx),
+            "colonization" => new Vellichor.UI.Menus.ColonizationMenu(ctx),
+            "moghouse" => new Vellichor.UI.Menus.MogHouseMenu(ctx),
+            "mogexit" => new Vellichor.UI.Menus.MogExitMenu(ctx, "town"),
+            "check" => new Vellichor.UI.Menus.CheckMenu(ctx, "target"),
+            "moglayout" => new Vellichor.UI.Menus.MogLayoutMenu(ctx),
+            "moggarden" => new Vellichor.UI.Menus.MogGardenMenu(ctx),
+            "mogremodel" => new Vellichor.UI.Menus.MogRemodelMenu(ctx),
             "config" => new Vellichor.UI.Menus.ConfigMenu(ctx),
+            "graphics" => new Vellichor.UI.Menus.GraphicsMenu(),
             "settings" => new Vellichor.UI.Menus.SettingsMenu(ctx),
             "widescan" => new Vellichor.UI.Menus.WidescanMenu(ctx),
             "trade" => new Vellichor.UI.Menus.TradeMenu(ctx),
@@ -4516,6 +6790,11 @@ public partial class Main : Node3D
             "shop" => new Vellichor.UI.Menus.ShopMenu(ctx),
             "sell" => new Vellichor.UI.Menus.SellMenu(ctx),
             "status" => new Vellichor.UI.Menus.StatusMenu(ctx),
+            "joblevels" => new Vellichor.UI.Menus.JobLevelsMenu(ctx),
+            "profile" => new Vellichor.UI.Menus.ProfileMenu(ctx),
+            "combatskills" => new Vellichor.UI.Menus.SkillsMenu(ctx, "Combat Skills", XiHeadless.Game.Skills.Combat),
+            "magicskills" => new Vellichor.UI.Menus.SkillsMenu(ctx, "Magic Skills", XiHeadless.Game.Skills.Magic),
+            "craftskills" => new Vellichor.UI.Menus.SkillsMenu(ctx, "Craft Skills", XiHeadless.Game.Skills.Craft),
             "keyitems" => new Vellichor.UI.Menus.KeyItemsMenu(ctx),
             "currencies" => new Vellichor.UI.Menus.CurrenciesMenu(ctx),
             "pool" => new Vellichor.UI.Menus.TreasurePoolMenu(ctx),
@@ -4552,13 +6831,24 @@ public partial class Main : Node3D
         Vellichor.Controls.GearSets.Load();
         _menus = new Vellichor.UI.Menus.MenuManager();
         AddChild(_menus);
+        Vellichor.UI.Menus.MenuSound.Attach(this);
         _menuCtx = new Vellichor.UI.Menus.MenuContext
         {
             State = () => ActiveState,
-            CastSpell = CastSpell,
+            CastSpell = id => CastSpell(id),
+            RequestCurrencies = () => _bridge?.RequestCurrencies(),
+            RequestConquest = () => _bridge?.RequestConquest(),
+            TrackStart = idx => _bridge?.TrackStart(idx),
+            TrackEnd = () => _bridge?.TrackEnd(),
+            SetSearchComment = (text, type) => _bridge?.SetSearchComment(text, type),
+            CaptureNextLine = (prompt, take) =>
+            {
+                _captureLine = take;
+                if (ActiveState is { } cws) cws.AddChat(XiHeadless.Game.ChatModes.System, "", prompt, cws.NowMs);
+            },
             CastSpellOn = CastSpellOn,
-            UseAbility = UseAbility,
-            UseWeaponskill = UseWeaponskill,
+            UseAbility = id => UseAbility(id),
+            UseWeaponskill = id => UseWeaponskill(id),
             UseItem = UseItem,
             DropItem = (c, s, q) => { _bridge?.DropItem(c, s, q); GD.Print($"[item] drop c{c} s{s} x{q}"); },
             MoveItem = (fc, fs, tc, q) => { _bridge?.MoveItem(fc, fs, tc, q); GD.Print($"[item] move c{fc}s{fs} -> c{tc} x{q}"); },
@@ -4573,6 +6863,19 @@ public partial class Main : Node3D
             CloseShop = CloseShop,
             InviteTarget = InvitePartyTarget,
             LeaveParty = LeavePartyCmd,
+            DisbandParty = () => _bridge?.DisbandParty(),
+            KickMember = name => _bridge?.KickMember(name),
+            ToggleConfig = ToggleConfigFlag,
+            SetPartyLanguages = mask => { _bridge?.SetPartyLanguages(mask); GD.Print($"[config] party languages 0x{mask:X}"); },
+            RequestPartyList = () =>
+            {
+                // The group table is a plain copy of the server's 0x0C8, which the reply re-sends, so drop it and
+                // let the reply rebuild it. The member list stays: the server's reload re-sends players only,
+                // and trusts would vanish until their next update.
+                if (ActiveState is { } pws) pws.Alliance.Clear();
+                _bridge?.RequestPartyList();
+                GD.Print("[party] member list requested");
+            },
             CancelBuff = id => { _bridge?.CancelBuff(id); GD.Print($"[buff] cancel #{id}"); },
             DoEmote = DoEmoteCmd,
             DoJobEmote = DoJobEmoteCmd,
@@ -4583,6 +6886,14 @@ public partial class Main : Node3D
                 if (ActiveState is { } ts && ts.CurrentTargetId != 0 && ts.Entities.TryGetValue(ts.CurrentTargetId, out var tte))
                 { _bridge?.TradeRequest(tte.Id, tte.Index); GD.Print($"[trade] request -> {tte.Name}"); }
             },
+            TradeNpc = items =>
+            {
+                if (ActiveState is { } ns && TargetedNpc(ns) is { } npc)
+                {
+                    _bridge?.TradeNpc(npc.Id, npc.Index, items);
+                    GD.Print($"[trade] hand {string.Join(", ", System.Linq.Enumerable.Select(items, i => $"slot {i.Slot} x{i.Qty}"))} to {npc.Name}");
+                }
+            },
             BazaarBrowse = () =>
             {
                 if (ActiveState is { } bs && bs.CurrentTargetId != 0 && bs.Entities.TryGetValue(bs.CurrentTargetId, out var bte))
@@ -4590,7 +6901,29 @@ public partial class Main : Node3D
             },
             BazaarBuy = slot => { _bridge?.BazaarBuy(slot, 1); GD.Print($"[bazaar] buy slot {slot}"); },
             BazaarOpen = () => { _bridge?.BazaarOpen(); GD.Print("[bazaar] open own"); },
-            BazaarClose = () => { _bridge?.BazaarClose(); GD.Print("[bazaar] close own"); },
+            BazaarExit = () => { _bridge?.BazaarExit(); GD.Print("[bazaar] leave"); },
+            BazaarSetPrices = () => { _bridge?.BazaarSetPrices(); GD.Print("[bazaar] setting prices"); },
+            BazaarPrice = (slot, price) => { _bridge?.BazaarPrice(slot, price); GD.Print($"[bazaar] price slot {slot} = {price}"); },
+            RequestEmoteList = () => _bridge?.RequestEmoteList(),
+            RequestBlacklist = () => _bridge?.RequestBlacklist(),
+            EditBlacklist = (name, add) => { _bridge?.EditBlacklist(name, add); GD.Print($"[blacklist] {(add ? "add" : "remove")} {name}"); },
+            MarkKeyItemSeen = kid =>
+            {
+                if (ActiveState is not { } kws) return;
+                _bridge?.MarkKeyItemSeen(kws.MyId, kws.MyIndex, kid);
+                // The server sends nothing back, so mark our copy too.
+                if (kws.KeyItemSeen[kid / 512] is { } seen) seen[kid % 512 / 8] |= (byte)(1 << (kid % 8));
+                GD.Print($"[keyitem] examined {kid}");
+            },
+            RequestRecipe = (craft, lvl, mode, page, index, rank) =>
+            {
+                _bridge?.RequestRecipe(craft, lvl, mode, page, index, rank);
+                GD.Print($"[recipe] craft {craft} level {lvl} mode {mode} page {page} index {index} rank {rank}");
+            },
+            RoeTake = id => { _bridge?.RoeCommand(0x10C, id); GD.Print($"[roe] take {id}"); },
+            RoeDrop = id => { _bridge?.RoeCommand(0x10D, id); GD.Print($"[roe] drop {id}"); },
+            RoeClaim = id => { _bridge?.RoeCommand(0x10E, id); GD.Print($"[roe] claim {id}"); },
+            SetBazaarMessage = text => { _bridge?.SetBazaarMessage(text); GD.Print($"[bazaar] message '{text}'"); },
             AuctionOpen = () => { _bridge?.AuctionOpen(); _bridge?.AuctionSalesStatus(); GD.Print("[auction] open + sales status"); },
             AuctionBid = (id, price, stack) => { _bridge?.AuctionBid(id, price, stack); GD.Print($"[auction] bid item {id} @ {price}g stack={stack}"); },
             AuctionSell = (slot, price, stack) => { _bridge?.AuctionSell(slot, price, stack); GD.Print($"[auction] sell slot {slot} @ {price}g stack={stack}"); },
@@ -4603,11 +6936,7 @@ public partial class Main : Node3D
                 _bridge?.Synthesize(crystal, cslot, mats);
                 GD.Print($"[synth] crystal {crystal} slot {cslot} + {mats.Length} material(s)");
             },
-            FishCast = () =>
-            {
-                var st = ActiveState;
-                if (st is not null) { _bridge?.FishCast(st.MyId, st.MyIndex); GD.Print("[fish] cast"); }
-            },
+            FishCast = StartFishing,
             FishingAction = mode =>
             {
                 var st = ActiveState;
@@ -4662,6 +6991,20 @@ public partial class Main : Node3D
             AhSales = () => { lock (_ahSales) return new System.Collections.Generic.List<Vellichor.Net.AuctionSale>(_ahSales); },
             AhStatus = () => _ahStatus,
             SpendMerit = (id, raise) => { _bridge?.SpendMerit(id, raise); GD.Print($"[merit] {(raise ? "raise" : "lower")} {id}"); },
+            SetBluSpell = (slot, spell, add) =>
+            {
+                bool sub = ActiveState is { MainJob: not 16, SubJob: 16 };
+                _bridge?.SetBluSpell(slot, spell, add, sub);
+                GD.Print($"[blu] {(add ? "set" : "remove")} spell {512 + spell} in slot {slot + 1}");
+            },
+            SetAutomatonPart = (slot, part, add) =>
+            {
+                bool sub = ActiveState is { MainJob: not 18, SubJob: 18 };
+                _bridge?.SetAutomatonPart(slot, part, add, sub);
+                GD.Print($"[pup] {(add ? "set" : "remove")} part {part} in slot {slot}");
+            },
+            RequestUnityMenu = () => { _bridge?.RequestUnityMenu(); GD.Print("[unity] standings requested"); },
+            UnityChat = on => { _bridge?.UnityChat(on); GD.Print($"[unity] chat {(on ? "on" : "off")}"); },
             SetMeritMode = limit => { _bridge?.SetMeritMode(limit); GD.Print($"[merit] mode {(limit ? "limit points" : "experience")}"); },
             SpendJobPoint = id => { _bridge?.SpendJobPoint(id); GD.Print($"[jp] spend on {id}"); },
             RequestJobPoints = () => { _bridge?.RequestJobPoints(); GD.Print("[jp] request tables"); },
@@ -4670,6 +7013,13 @@ public partial class Main : Node3D
             GuildRequest = sell => { if (sell) _bridge?.GuildRequestSellList(); else _bridge?.GuildRequestBuyList(); GD.Print($"[guild] request {(sell ? "sell" : "buy")} list"); },
             GuildTrade = (item, slot, qty, buying) =>
             {
+                // A sale names the stack it sells from: this server checks the item in that main-bag slot against the
+                // id ("attempting to sell an invalid item" from slot 0, gil's entry).
+                if (!buying)
+                {
+                    if (ActiveState?.FindItem(item, 0) is not { } at) { GD.Print($"[guild] item {item} is not in the bag"); return; }
+                    slot = at.slot;
+                }
                 if (buying) _bridge?.GuildBuy(item, slot, qty); else _bridge?.GuildSell(item, slot, qty);
                 GD.Print($"[guild] {(buying ? "buy" : "sell")} item {item} x{qty} slot {slot}");
             },
@@ -4678,9 +7028,52 @@ public partial class Main : Node3D
                 if (lot) _bridge?.LotPoolItem(slot); else _bridge?.PassPoolItem(slot);
                 GD.Print($"[pool] {(lot ? "lot" : "pass")} on slot {slot}");
             },
-            Delivery = c => { _bridge?.DeliveryCommand(c); GD.Print($"[delivery] command 0x{c:X2}"); },
-            DeliverySlot = (c, slot) => { _bridge?.DeliveryCommand(c, 0, slot); GD.Print($"[delivery] command 0x{c:X2} slot {slot}"); },
-            EquipLinkshell = (slot, cont, on) => { _bridge?.EquipLinkshell(slot, cont, on); GD.Print($"[linkshell] {(on ? "equip" : "unequip")} slot {slot}"); },
+            MannequinDress = (cont, slot, piece, gearSlot, on) =>
+            {
+                // Storage (container 2) is the only place the server takes mannequin gear from.
+                _bridge?.Subcontainer(on ? 1u : 2u, cont, slot, piece, 2, gearSlot);
+                GD.Print($"[mannequin] ({cont},{slot}) piece {piece} {(on ? $"<- storage slot {gearSlot}" : "cleared")}");
+            },
+            MannequinStrip = (cont, slot) => { _bridge?.Subcontainer(5, cont, slot, 0, 2, 0); GD.Print($"[mannequin] ({cont},{slot}) stripped"); },
+            MogExit = mode =>
+            {
+                var mws = ActiveState;
+                if (mws is null) return;
+                _bridge?.RequestZoneLine(Vellichor.Net.EntityBridge.MogHouseExitRect, mws.X, mws.Y, mws.Z, 0, mode);
+                GD.Print($"[mog] leave the Mog House (exit mode {mode})");
+            },
+            MogCommand = (kind, param) => { _bridge?.MyroomCommand(kind, param); GD.Print($"[mog] command {kind} param {param}"); },
+            MogPlace = (id, cont, slot, second, col, level, row, rot) =>
+            {
+                _bridge?.MyroomLayout(id, slot, cont, second, col, level, row, rot);
+                GD.Print($"[mog] place item {id} ({cont},{slot}) on {(second ? "2F" : "1F")} col {col} row {row} level {level} rot {rot}");
+            },
+            MogStore = (id, cont, slot) => { _bridge?.MyroomStoreFurniture(id, slot, cont); GD.Print($"[mog] store item {id} ({cont},{slot})"); },
+            MogLayoutDone = () => { _bridge?.MyroomLayout(0, 0, 0, false, 0, 0, 0, 0); GD.Print("[mog] finished rearranging"); },
+            MogPlantAdd = (pot, pc, ps, add, ac, as_) =>
+            {
+                _bridge?.MyroomPlantAdd(pot, ps, pc, add, as_, ac);
+                GD.Print($"[mog] feed item {add} ({ac},{as_}) to pot {pot} ({pc},{ps})");
+            },
+            MogPlantCheck = (pot, pc, ps) => { _bridge?.MyroomPlantCheck(pot, ps, pc); GD.Print($"[mog] examine pot {pot} ({pc},{ps})"); },
+            MogPlantCrop = (pot, pc, ps, discard) => { _bridge?.MyroomPlantCrop(pot, ps, pc, discard); GD.Print($"[mog] {(discard ? "discard" : "harvest")} pot {pot} ({pc},{ps})"); },
+            MogPlantStop = (pot, pc, ps) => { _bridge?.MyroomPlantStop(pot, ps, pc); GD.Print($"[mog] dry pot {pot} ({pc},{ps})"); },
+            DeliveryOpen = () => { _bridge?.OpenDeliveryBox(); GD.Print("[delivery] open"); },
+            DeliveryTake = slot => { _bridge?.TakeDelivery(slot); GD.Print($"[delivery] take slot {slot}"); },
+            DeliveryReturn = slot => { _bridge?.ReturnDelivery(slot); GD.Print($"[delivery] return slot {slot}"); },
+            DeliveryClose = () => { _bridge?.CloseDeliveryBox(); GD.Print("[delivery] close"); },
+            DeliveryOpenSend = () => { _bridge?.OpenSendBox(); GD.Print("[delivery] open outgoing"); },
+            DeliveryTakeBack = slot => { _bridge?.TakeBackParcel(slot); GD.Print($"[delivery] take back slot {slot}"); },
+            DeliverySend = (post, inv, qty, to) => { _bridge?.SendParcel(post, inv, qty, to); GD.Print($"[delivery] send inventory slot {inv} x{qty} to {to} via slot {post}"); },
+            EquipLinkshell = (slot, cont, on, ls) => { _bridge?.EquipLinkshell(slot, cont, on, ls); GD.Print($"[linkshell] {(on ? "equip" : "unequip")} slot {slot} as {ls}"); },
+            CreateLinkshell = (slot, name) =>
+            {
+                // A colour of our choosing; retail asks for one, which this menu does not yet.
+                _bridge?.CreateLinkshell(slot, name, 15, 8, 2);
+                GD.Print($"[linkshell] create '{name}' from slot {slot}");
+            },
+            MakeLinkpearl = ls => { _bridge?.MakeLinkpearl(ls); GD.Print($"[linkshell] make pearl from {ls}"); },
+            LinkshellMessage = (set, ls, text) => { _bridge?.LinkshellMessage(set, ls, text); GD.Print($"[linkshell] {(set ? "set" : "get")} message {ls} '{text}'"); },
             TradeRespond = k => { _bridge?.TradeRespond(k); GD.Print($"[trade] respond kind={k}"); },
             // The trade slot comes from what the SERVER has confirmed we put up (0x025 fills TradeMine),
             // not from a local counter. A counter drifts the moment an offer is refused, and it has no way
@@ -4728,6 +7121,13 @@ public partial class Main : Node3D
         if (_bridge is null || ws is null || ws.CurrentTargetId == 0) return;
         if (!ws.Entities.TryGetValue(ws.CurrentTargetId, out var te)) return;
         ws.ConTargetId = te.Id; ws.ConDifficulty = -1; ws.ConMobLevel = 0;
+        // A player answers with 0x0C9 (jobs, linkshell, every piece worn) instead of the mob con message,
+        // so open the page that shows it; it fills in as the two halves of the reply land.
+        if (te.IsPc && te.Id != ws.MyId)
+        {
+            ws.InspectId = 0; ws.InspectGear.Clear();
+            if (_menuCtx is not null) _menus?.Open(new Vellichor.UI.Menus.CheckMenu(_menuCtx, te.Name));
+        }
         _bridge.SendCheck(te.Id, te.Index);
         GD.Print($"[action] /check {te.Name}");
     }
@@ -4737,25 +7137,78 @@ public partial class Main : Node3D
     private bool _enterWasDown;
     private bool _shopAutoOpened;
     private bool _autoEngaged;
+    private double _lastWsTry;
+    private readonly System.Collections.Generic.Dictionary<uint, int> _engageRefused = new();
+    private long _engageChatSeq;
 
-    /// The currently-targeted NPC (allegiance 2-4 = town/quest NPC, doors, etc.), or null. Used for Talk.
+    /// True if a chat line containing `text` arrived after chat sequence `since`.
+    private static bool ChatSince(XiHeadless.Game.WorldState ws, long since, string text)
+    {
+        long fresh = ws.ChatSeq - since;
+        if (fresh <= 0) return false;
+        XiHeadless.Game.ChatLine[] lines;
+        try { lines = System.Linq.Enumerable.ToArray(ws.ChatLog); } catch { return false; }
+        for (long i = System.Math.Max(0, lines.Length - fresh); i < lines.Length; i++)
+            if (lines[i].Message.Contains(text, System.StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// The currently-targeted NPC (town and quest NPCs, doors, home points), or null. Used for Talk.
     private XiHeadless.Game.Entity? TargetedNpc(XiHeadless.Game.WorldState ws)
     {
         if (ws.CurrentTargetId == 0 || !ws.Entities.TryGetValue(ws.CurrentTargetId, out var e)) return null;
-        return e.Allegiance is >= 2 and <= 4 ? e : null;
+        return e.IsNpc ? e : null;
+    }
+
+    /// Talk to an NPC. The server drops a talk from beyond 6 yalms without a word (0x01a_action.cpp), so the
+    /// client says so itself with the system table's "Target out of range." (7031 #9) instead of sending it.
+    private void TalkToNpc(XiHeadless.Game.WorldState ws, XiHeadless.Game.Entity npc)
+    {
+        float d = new Vector3(npc.X - ws.X, npc.Y - ws.Y, npc.Z - ws.Z).Length();
+        if (d > 6.0f)
+        {
+            ws.AddChat(XiHeadless.Game.ChatModes.Unknown, "", ZoneDialogs?.SystemText(9) ?? "Target out of range.", ws.NowMs);
+            GD.Print($"[action] {npc.Name} is {d:0.0} yalms away, out of talking range");
+            return;
+        }
+        _bridge?.TalkTo(npc.Id, npc.Index);
+        GD.Print($"[action] talk to {npc.Name} (0x{npc.Id:X} #{npc.Index}) at {Time.GetTicksMsec()} ms");
+    }
+
+    /// A sub-target token (<st>, <stpc>, <stnpc>) opens the cursor for the action; false when the token is
+    /// not one, so the caller resolves it as an ordinary target.
+    private bool OpenSubTarget(string actionName, string token, System.Action<uint> act)
+    {
+        if (Vellichor.UI.Menus.SubTargetMenu.ScopeFor(token) is not { } scope) return false;
+        if (_menuCtx is not null) _menus?.Open(new Vellichor.UI.Menus.SubTargetMenu(_menuCtx, actionName, act, scope));
+        return true;
     }
 
     /// Release the active NPC event/cutscene (0x05B end) so the client isn't stuck in it.
     private void EndCurrentEvent(XiHeadless.Game.WorldState ws)
     {
+        StopEventVm();
         _bridge?.EndEvent(ws.EventNpcId, ws.EventNpcIndex, ws.EventId);
         GD.Print($"[action] end event #{ws.EventId}");
+        ws.ClearEvent();
     }
+    /// How close the player walks before stopping, for /follow and the auto-approach alike. The server's
+    /// melee check is tighter than it looks: stopping at 3.5 yalms left every swing answered with "out of
+    /// range", so an approach has to finish the job. Follow used to stop at 3.5 and the approach at 2.2,
+    /// which is why following a monster never got you close enough to hit it.
+    private const float MeleeReach = 2.2f;
+
     private uint _followId;      // when set, the player continuously walks toward this entity (/follow)
     private bool _autoRun;       // toggle: simulate holding forward until cancelled or S is pressed
     private bool _liveMenuOpened;          // VELLICHOR_MENU in a LIVE session, opened once in zone
     private double _lastEngageTry = -99;   // throttles auto-engage retries until the server confirms
-    private bool _walkMode;      // toggle: walk (slow + wlk clip) instead of run
+    // toggle: walk (slow + wlk clip) instead of run. VELLICHOR_WALKMODE=1 starts in walk mode, so a live run
+    // can show the walk without a key press.
+    // Walk instead of run. misc.walk_toggle is the saved default and the Walk key flips it for the
+    // session; VELLICHOR_WALKMODE=1 forces it on so a live run can prove the walk clip and speed.
+    private bool _walkMode = System.Environment.GetEnvironmentVariable("VELLICHOR_WALKMODE") == "1";
+    private readonly bool _navLog = System.Environment.GetEnvironmentVariable("VELLICHOR_NAVLOG") == "1";
+    private ulong _stuckLogMs, _navStepLogMs;
 
     /// Toggle /follow on the current target. Following tracks the entity's position each tick; any manual
     /// move key or the target leaving cancels it.
@@ -4770,8 +7223,79 @@ public partial class Main : Node3D
     }
 
     private Vector3? _navTarget; // when set, the player auto-walks toward this Godot position (auto-approach)
+    // Navmesh pathing for the auto-walk. The server's own navmeshes (the .nav files LandSandBoat builds,
+    // the same ones the XiHeadless bots walk on), one per zone, named like the server's zone names.
+    private XiHeadless.Navigation.NavMesh? _navMesh;
+    private ushort _navMeshFor = ushort.MaxValue;
+    private bool _navMeshInMog;
+    private System.Collections.Generic.List<Vector3>? _navPath;   // remaining waypoints, Godot space
+    private Vector3 _navPathGoal;
+    private ulong _navPathAtMs;
+
+    private void EnsureNavMesh(XiHeadless.Game.WorldState ws)
+    {
+        bool inMog = ws.MogHouseModel != 0 && Vellichor.UI.Menus.GameData.HasMogHouse(ws.ZoneId);
+        if (ws.ZoneId == _navMeshFor && inMog == _navMeshInMog) return;
+        _navMeshFor = ws.ZoneId; _navMeshInMog = inMog; _navMesh = null; _navPath = null;
+        if (inMog) return;   // the room has no navmesh; it is one open floor
+        string dir = System.Environment.GetEnvironmentVariable("VELLICHOR_NAVMESH_DIR")
+                     ?? System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile),
+                                               "Code/Lua/Personal/temp/server/navmeshes");
+        string path = System.IO.Path.Combine(dir, XiHeadless.Game.Zonelines.Name(ws.ZoneId) + ".nav");
+        if (!System.IO.File.Exists(path)) { GD.Print($"[nav] no navmesh for zone {ws.ZoneId} ({path})"); return; }
+        try { _navMesh = XiHeadless.Navigation.NavMesh.Load(path); GD.Print($"[nav] zone {ws.ZoneId}: navmesh {System.IO.Path.GetFileName(path)}"); }
+        catch (System.Exception e) { GD.Print($"[nav] zone {ws.ZoneId}: navmesh failed to load ({e.GetType().Name})"); }
+    }
+
+    /// The point to walk at next on the way to goal (both Godot space): the next navmesh waypoint, or the
+    /// goal itself when there is no mesh or no path. The path is worked out again when the goal moves
+    /// more than 3 yalms (a monster walking off) or every two seconds.
+    private Vector3 NextWaypoint(XiHeadless.Game.WorldState ws, Vector3 from, Vector3 goal)
+    {
+        EnsureNavMesh(ws);
+        if (_navMesh is null) return goal;
+        ulong now = Time.GetTicksMsec();
+        if (_navPath is null || _navPathGoal.DistanceTo(goal) > 3f || now - _navPathAtMs > 2000)
+        {
+            _navPathGoal = goal; _navPathAtMs = now;
+            float ys = EntityRenderer.YSign;
+            try
+            {
+                var pts = _navMesh.FindPath(-from.X, from.Y / ys, from.Z, -goal.X, goal.Y / ys, goal.Z);
+                _navPath = pts.Count > 0 ? pts.ConvertAll(p => new Vector3(-p.x, ys * p.y, p.z)) : null;
+                if (System.Environment.GetEnvironmentVariable("VELLICHOR_NAVLOG") == "1")
+                    GD.Print($"[nav] path {pts.Count} pts from ({-from.X:0.0},{from.Y / ys:0.0},{from.Z:0.0}) to ({-goal.X:0.0},{goal.Y / ys:0.0},{goal.Z:0.0})"
+                             + (pts.Count > 0 ? $": {string.Join(" ", System.Linq.Enumerable.Select(System.Linq.Enumerable.Take(pts, 5), q => $"({q.x:0.0},{q.y:0.0},{q.z:0.0})"))}" : ""));
+            }
+            catch (System.Exception e) { _navPath = null; GD.Print($"[nav] path failed: {e.GetType().Name} {e.Message}"); }
+        }
+        if (_navPath is null) return goal;
+        while (_navPath.Count > 1 && ((_navPath[0] - from) with { Y = 0 }).Length() < 1.0f) _navPath.RemoveAt(0);
+        return _navPath.Count > 0 ? _navPath[0] : goal;
+    }
+
+    // How close the auto-walk gets before it stops: melee reach for a fight, almost all the way for a zone
+    // line (stopping at melee reach left the character 2 yalms short of a line only 2 yalms deep).
+    private float _navStop = MeleeReach;
+    // The tallest step the walk climbs without being told: a little over an FFXI stair riser.
+    private const float StepUp = 0.6f;
 
     /// R: toggle auto-attack on the current target by sending the 0x01A engage/disengage action. Live only.
+    /// Turn to face an entity: the heading the next 0x015 carries, and the body to match.
+    private void FaceTarget(XiHeadless.Game.WorldState ws, uint id)
+    {
+        ws.FaceEntity(id);
+        if (_playerBody is { } pb) pb.Rotation = new Vector3(0, EntityRenderer.HeadingToYaw(ws.Rotation), 0);
+    }
+
+    /// While engaged and standing still, keep facing the target, as retail does. The server refuses melee
+    /// swings at a target we are not facing ("Unable to see"), so without this /attack swung at nothing.
+    private void EngagedFacing(XiHeadless.Game.WorldState ws)
+    {
+        if (!_engaged || ws.Moving || ws.CurrentTargetId == 0 || !ws.Entities.ContainsKey(ws.CurrentTargetId)) return;
+        FaceTarget(ws, ws.CurrentTargetId);
+    }
+
     private void ToggleEngage()
     {
         var ws = ActiveState;
@@ -4790,8 +7314,107 @@ public partial class Main : Node3D
         if (_bridge is null || ws is null || ws.CurrentTargetId == 0) return;
         if (!ws.MyLook.Known || ws.MyLook.Ranged == 0) { GD.Print("[action] ranged attack: no ranged weapon equipped"); return; }
         if (!ws.Entities.TryGetValue(ws.CurrentTargetId, out var te)) return;
+        // The server refuses a shot unless we face the target (range_state.cpp, "Unable to see"); retail
+        // turns you toward it. The heading rides the 0x015 sent at the head of the same batch.
+        FaceTarget(ws, te.Id);
         _bridge.SendAction(Vellichor.Net.EntityBridge.ActShoot, te.Id, te.Index, 0);
         GD.Print($"[action] ranged attack {te.Name} (0x{te.Id:X})");
+    }
+
+    /// Flip one settings flag from what the server last said it was (0x0B4).
+    /// Retail's Environment Animation (graphics.environment_animation: 0 off, 1 normal, 2 smooth): off hides the
+    /// zone's ambient effects (ZoneLoader.AmbientEffectsName). Applied when the setting or the zone changes.
+    private void EnvironmentAnimationTick()
+    {
+        if (_zoneNode?.GetNodeOrNull<Node3D>(ZoneLoader.AmbientEffectsName) is not { } fx) return;
+        bool on = Vellichor.Controls.ClientSettings.GetInt("graphics.environment_animation", 2) != 0;
+        if (fx.Visible != on) { fx.Visible = on; GD.Print($"[graphics] environment animation {(on ? "on" : "off")}"); }
+    }
+
+    private int _regionPending = -1;
+    private ulong _regionPendingSince;
+
+    /// Print the arrival's Region Info line once 0x05E has said who holds the region (asked for on zone load), or
+    /// without the holder after five seconds.
+    private void RegionInfoTick(XiHeadless.Game.WorldState ws)
+    {
+        if (_regionPending < 0) return;
+        bool known = ws.ConquestKnown && _regionPending < ws.ConquestRegions.Length;
+        if (!known && Time.GetTicksMsec() - _regionPendingSince < 5000) return;
+        string name = Vellichor.UI.Menus.GameData.Regions[_regionPending];
+        string held = known ? $", held by {Vellichor.UI.Menus.ConquestMenu.Owner(ws.ConquestRegions[_regionPending].Item4)}" : "";
+        ws.AddChat(0, "", $"Region: {name}{held}.", ws.NowMs);
+        GD.Print($"[region] {name}{held}");
+        _regionPending = -1;
+    }
+
+    /// Answer a party invite (the Y/N prompt, or Ignore invites declining it unseen).
+    private void AnswerInvite(XiHeadless.Game.WorldState ws, bool yes)
+    {
+        _bridge?.RespondPartyInvite(yes);
+        ws.PartyInvitePending = false;
+        GD.Print($"[party] {(yes ? "accepted" : "declined")} invite");
+    }
+
+    /// Answer a trade request (the Y/N prompt, or Ignore trades declining it unseen).
+    private void AnswerTradeRequest(XiHeadless.Game.WorldState ws, bool yes)
+    {
+        _bridge?.TradeRespond(yes ? Vellichor.Net.EntityBridge.TradeAccept : Vellichor.Net.EntityBridge.TradeCancel, ws.TradeCounter);
+        ws.TradeRequested = false;
+        if (!yes) ws.TradeReset();
+        GD.Print($"[trade] {(yes ? "accepted" : "declined")} the request");
+    }
+
+    /// Retail's Ignore invites and Ignore trades (misc.ignore_invites, misc.ignore_trades): a request is declined
+    /// before it is shown.
+    private void IgnoreRequestsTick(XiHeadless.Game.WorldState ws)
+    {
+        if (ws.PartyInvitePending && Vellichor.Controls.ClientSettings.GetInt("misc.ignore_invites", 0) == 1) AnswerInvite(ws, false);
+        if (ws.TradeRequested && Vellichor.Controls.ClientSettings.GetInt("misc.ignore_trades", 0) == 1) AnswerTradeRequest(ws, false);
+    }
+
+    private void ToggleConfigFlag(uint flag)
+    {
+        if (ActiveState is not { } ws) return;
+        bool on = (ws.ConfigFlags & flag) == 0;
+        _bridge?.SetConfigFlag(flag, on);
+        GD.Print($"[config] flag 0x{flag:X} -> {(on ? "on" : "off")}");
+    }
+
+    /// Switching targets while engaged tells the server to fight the new one (0x01A category 0x0F,
+    /// ChangeTarget), as retail does; otherwise the auto-attack carries on at the old target.
+    private void RetargetWhileEngaged(XiHeadless.Game.WorldState ws, XiHeadless.Game.Entity e)
+    {
+        if (!_engaged || !e.IsMob) return;
+        _bridge?.SendAction(0x0F, e.Id, e.Index, 0);
+        GD.Print($"[action] change target to {e.Name} (0x{e.Id:X})");
+    }
+
+    /// /target <name>: the nearest entity whose name contains the text becomes the target.
+    private void TargetByName(string name)
+    {
+        var ws = ActiveState;
+        if (ws is null || name.Length == 0) return;
+        var (best, bd) = NearestNamed(ws, name);
+        if (best is null) { GD.Print($"[target] nothing named '{name}'"); return; }
+        ws.CurrentTargetId = best.Id;
+        RetargetWhileEngaged(ws, best);
+        GD.Print($"[target] {best.Name} (0x{best.Id:X}) at {bd:F1}");
+    }
+
+    /// The nearest entity other than us whose name contains the text, and how far it is.
+    private static (XiHeadless.Game.Entity? entity, float distance) NearestNamed(XiHeadless.Game.WorldState ws, string name)
+    {
+        XiHeadless.Game.Entity[] ents;
+        try { ents = System.Linq.Enumerable.ToArray(ws.Entities.Values); } catch { return (null, 0f); }
+        XiHeadless.Game.Entity? best = null; float bd = float.MaxValue;
+        foreach (var e in ents)
+        {
+            if (e.Id == ws.MyId || string.IsNullOrEmpty(e.Name) || !e.Name.Contains(name, System.StringComparison.OrdinalIgnoreCase)) continue;
+            float d = new Vector3(e.X - ws.X, e.Y - ws.Y, e.Z - ws.Z).Length();
+            if (d < bd) { bd = d; best = e; }
+        }
+        return (best, bd);
     }
 
     /// Tab targeting: advance CurrentTargetId to the next entity ordered by distance from the player
@@ -4804,12 +7427,13 @@ public partial class Main : Node3D
         try { ents = System.Linq.Enumerable.ToArray(ws.Entities.Values); } catch { return; }
         var origin = _playerBody?.Position ?? SelfToGodot(ws);
         var ordered = System.Linq.Enumerable.ToList(System.Linq.Enumerable.OrderBy(
-            System.Linq.Enumerable.Where(ents, en => string.IsNullOrEmpty(ws.MyName) || en.Name != ws.MyName),
+            System.Linq.Enumerable.Where(ents, en => (string.IsNullOrEmpty(ws.MyName) || en.Name != ws.MyName) && !en.ServerHidden),
             en => new Vector3(-en.X, EntityRenderer.YSign * en.Y, en.Z).DistanceTo(origin)));
         if (ordered.Count == 0) return;
         int cur = ordered.FindIndex(en => en.Id == ws.CurrentTargetId);
         var next = ordered[(cur + 1) % ordered.Count];
         ws.CurrentTargetId = next.Id;
+        RetargetWhileEngaged(ws, next);
         GD.Print($"[target] {next.Name} ({next.Id})");
     }
 
@@ -4825,6 +7449,7 @@ public partial class Main : Node3D
         foreach (var en in ents)
         {
             if (!string.IsNullOrEmpty(ws.MyName) && en.Name == ws.MyName) continue;
+            if (en.ServerHidden) continue;   // HideFlag / SleepFlag: untargetable
             var wp = new Vector3(-en.X, EntityRenderer.YSign * en.Y, en.Z) + new Vector3(0, 1f, 0);
             if (_cam.IsPositionBehind(wp)) continue;
             float d = _cam.UnprojectPosition(wp).DistanceTo(screen);
@@ -4837,32 +7462,92 @@ public partial class Main : Node3D
     /// (Re)builds the rendered zone for a server zone id. id &lt; 0 uses the default zone.
     /// Unmapped ids fall back to the default but are logged so the catalog can be filled in.
     /// </summary>
-    private void LoadZoneById(int zoneId)
+    /// <param name="background">build the zone on a worker and swap it in when it is ready (a live zone change);
+    /// the curtain stays up and the old zone stays drawn meanwhile. The offline start and the zone bench load
+    /// on the calling frame.</param>
+    private void LoadZoneById(int zoneId, int mogHouse = 0, bool background = false)
     {
-        bool isChange = _loadedZone != int.MinValue && _loadedZone != zoneId;
+        bool isChange = _loadedZone != int.MinValue && (_loadedZone != zoneId || _requestedMogHouse != mogHouse);
+        _requestedMogHouse = mogHouse;
         _loadedZone = zoneId; // remember the REQUESTED id so we don't reload every frame
         int useId = zoneId >= 0 ? zoneId : ZoneCatalog.DefaultZoneId;
-        string name = ZoneCatalog.NameFor(useId) ?? $"zone {useId}";
+        // Inside a Mog House the zone id stays the town's; only the model changes. The server reports Mog
+        // House login state from a stored flag even out in the field, falling back to a default model, so
+        // the flag is honoured only in a zone that has Mog Houses.
+        if (mogHouse != 0) Vellichor.UI.Menus.GameData.Load(ProjectSettings.GlobalizePath("res://data"));
+        if (mogHouse != 0 && !Vellichor.UI.Menus.GameData.HasMogHouse(useId))
+        {
+            GD.Print($"[zone] Mog House state reported in zone {useId}, which has none; drawing the zone");
+            mogHouse = 0;
+        }
+        if (ZoneCatalog.MogHouseFileId(mogHouse) < 0) mogHouse = 0;
+        _loadedMogHouse = mogHouse;
+        string name = mogHouse != 0 ? "Mog House" : ZoneCatalog.NameFor(useId) ?? $"zone {useId}";
         // The curtain hides the frame where the old zone is freed and the new one is not yet placed. Only on
         // a real change: the first load happens behind the harness startup anyway.
         ulong swapStart = Time.GetTicksUsec();
         if (isChange) _loading?.Begin(name);
 
         // zone id -> zone_data file id (client formula) -> ROM path (FTABLE, repack-proof).
-        string? full = _dat?.ResolveFileId(ZoneCatalog.FileIdFor(useId));
+        string? full = _dat?.ResolveFileId(LoadedZoneFileId());
         if (full is null || !System.IO.File.Exists(full))
         {
-            GD.Print($"[zone] id {zoneId} ({name}) -> file id {ZoneCatalog.FileIdFor(useId)} did not resolve to a DAT — placeholder.");
+            GD.Print($"[zone] id {zoneId} ({name}) -> file id {LoadedZoneFileId()} did not resolve to a DAT, placeholder.");
             _cam!.Position = new Vector3(0, 3, 8);
             LoadPlaceholder();
             return;
         }
 
-        // Free any previously-built zone (live zone change) before rebuilding.
+        if (background)
+        {
+            // The zone builds off the frame (materials, textures, meshes and nodes are all outside the scene tree
+            // until FinishZoneLoad adds them); a zone change used to freeze for the whole build.
+            int seq = ++_zoneLoadSeq;
+            string path = full;
+            // Until the new zone lands, nothing may stand the player on the old one: the arrival's ground settle
+            // put Zzthenenfen on East Sarutabaruta's colliders at Windurst Woods' coordinates (y 7.7 to 4.1) before
+            // Windurst Woods existed. The old zone stays drawn under the curtain, but its collider goes now.
+            _zoneLoadInFlight = true;
+            _colliderCells = null;
+            if (_zoneNode is not null)
+                foreach (var c in _zoneNode.GetChildren()) if (c is StaticBody3D sb) sb.QueueFree();
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                Node3D? built = null; string rep = ""; Aabb bb = default;
+                try { built = ZoneLoader.Load(path, out rep, out bb); }
+                catch (System.Exception e) { rep = $"build failed: {e.GetType().Name}: {e.Message}"; }
+                Callable.From(() =>
+                {
+                    if (seq != _zoneLoadSeq) { built?.QueueFree(); return; }   // a newer zone change superseded it
+                    if (built is null) { GD.Print($"[zone] {name}: {rep}"); LoadPlaceholder(); _loading?.Release(0); return; }
+                    FinishZoneLoad(built, rep, bb, full, useId, mogHouse, name, swapStart);
+                }).CallDeferred();
+            });
+            return;
+        }
+        ++_zoneLoadSeq;
+        var zone = ZoneLoader.Load(full, out string report, out Aabb b);
+        FinishZoneLoad(zone, report, b, full, useId, mogHouse, name, swapStart);
+    }
+
+    private int _zoneLoadSeq;
+    private bool _zoneLoadInFlight;
+    // The loaded zone's DAT, and its effects decoded on first need (map schedulers, EntityRenderer.ZoneEffects).
+    private string? _zoneDatPath, _zoneEffectsPath;
+    private Vellichor.Dat.EffectData? _zoneEffects;   // a background zone build is running: hold the ground settle until it lands
+
+    /// The main-thread half of a zone load: swap the built zone in for the old one and hand it to everything
+    /// that depends on the zone (colliders, sky, map, water stand-in, camera).
+    private void FinishZoneLoad(Node3D zone, string report, Aabb b, string full, int useId, int mogHouse, string name, ulong swapStart)
+    {
+        _zoneLoadInFlight = false;
+        _zoneDatPath = full;
+        var swf = System.Diagnostics.Stopwatch.StartNew();
+        // Free any previously-built zone (live zone change) now that its replacement exists.
         _zoneNode?.QueueFree();
         _water?.QueueFree();
 
-        var zone = ZoneLoader.Load(full, out string report, out Aabb b);
+        PutOnZoneLayer(zone);
         AddChild(zone);
         _zoneNode = zone;
         // Collider build (merging every mesh's faces into one ConcavePolygonShape3D) dominates load time for
@@ -4875,38 +7560,81 @@ public partial class Main : Node3D
         // not an approximation. A zone without one falls back to the generic curve.
         if (_sky is not null)
         {
+            var tint = new System.Collections.Generic.List<StandardMaterial3D>();
+            if (zone.HasMeta(ZoneLoader.TintMaterialsMeta))
+                foreach (var v in zone.GetMeta(ZoneLoader.TintMaterialsMeta).AsGodotArray())
+                    if (v.AsGodotObject() is StandardMaterial3D sm) tint.Add(sm);
+            _sky.SetZoneMaterials(tint);
+            var zl = new System.Collections.Generic.List<OmniLight3D>();
+            if (zone.HasMeta(ZoneLoader.PointLightsMeta))
+                foreach (var v in zone.GetMeta(ZoneLoader.PointLightsMeta).AsGodotArray())
+                    if (v.AsGodotObject() is OmniLight3D ol) zl.Add(ol);
+            _sky.SetZoneLights(zl);
+            _sky.Indoors = mogHouse != 0;
             try
             {
                 var keys = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(full));
                 _sky.SetZoneLighting(keys);
-                if (keys.Count > 0) GD.Print($"[sky] zone {useId} carries {keys.Count} lighting keys");
+                _sky.Indoors = mogHouse != 0 || Vellichor.Dat.ZoneLighting.IsIndoors(keys);
+                if (keys.Count > 0) GD.Print($"[sky] zone {useId} carries {keys.Count} lighting keys{(_sky.Indoors ? ", indoors" : "")}");
             }
             catch (System.Exception e) { GD.Print($"[sky] zone {useId} lighting: {e.GetType().Name}"); _sky.SetZoneLighting(null); }
         }
         GD.Print($"Zone: [{useId} {name}] {report}");
         // Re-ground the player and lift the curtain now that the new geometry exists.
         _pendingGroundSnap = 2;
-        _map?.SetZone(b, $"{name}  ({useId})");
+        // The zone's own painted map, out of the DATs, when we ship an index entry for it.
+        _mapArt ??= new Render.MapArt(_dat, _corpusDir, ProjectSettings.GlobalizePath("res://data"));
+        var art = _mapArt.Texture(useId);
+        var artWorld = _mapArt.WorldRect(useId);
+        if (art is not null && _mapArt.Describe(useId) is { } artInfo)
+            GD.Print($"[map] zone {useId} art {artInfo.Image} {artInfo.Width}x{artInfo.Height} from {artInfo.Dat}, "
+                     + (artWorld is { } aw ? $"scale {artInfo.Scale} world x {aw.Position.X:0}..{aw.End.X:0} z {aw.Position.Y:0}..{aw.End.Y:0}" : "no placement"));
+        if (_map is not null)
+        {
+            // The zone's other maps for Change Map, and the floor the server says we are on (zone-in SubMapNumber).
+            var mapArt = _mapArt;
+            int zoneForMaps = useId;
+            _map.MapCount = _mapArt.Count(useId);
+            _map.MapAt = i => (mapArt.Texture(zoneForMaps, i), mapArt.WorldRect(zoneForMaps, i));
+        }
+        _map?.SetZone(b, $"{name}  ({useId})", art, artWorld);
+        if (_map is not null && ActiveState is { SubMap: > 0 } subWs && subWs.SubMap < _map.MapCount) _map.ShowMap(subWs.SubMap);
+        // Offline check of Change Map: VELLICHOR_MAPINDEX=<n> shows the zone's map n (0 based) from the start.
+        if (_map is not null && int.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_MAPINDEX"), out var mapIdx)) _map.ShowMap(mapIdx);
+        _zoneArt = art; _zoneArtWorld = artWorld;   // kept for a HUD built after the zone loads
+        // Retail's Region Info (misc.region_info): arriving names the zone's conquest region and who holds it, once
+        // the standings are known (0x05E).
+        if (Vellichor.Controls.ClientSettings.GetInt("misc.region_info", 1) == 1 && ActiveState is not null
+            && Vellichor.UI.Menus.GameData.ZoneRegion.TryGetValue(useId, out var region)
+            && Vellichor.UI.Menus.GameData.Regions.ContainsKey(region))
+        {
+            _bridge?.RequestConquest();
+            _regionPending = region;
+            _regionPendingSince = Time.GetTicksMsec();
+        }
+        _hud?.SetMinimapArt(art, artWorld);
         _loading?.Release((Time.GetTicksUsec() - swapStart) / 1000.0);
+        // The zone is drawn: tell the server we are ready for the spawns around us.
+        _bridge?.ReadyForEntities();
+        GD.Print($"[zone] swap: finish took {swf.Elapsed.TotalMilliseconds:0} ms");
 
         // Water plane: the DAT has no ground under rivers/ponds, so drop a translucent plane near
         // the low point — it shows through no-ground regions as water, occluded by higher terrain.
         // It's a single-level approximation, so it floods zones whose real water isn't one flat
         // level (or a char standing at the zone floor); VELLICHOR_NOWATER skips it.
-        if (System.Environment.GetEnvironmentVariable("VELLICHOR_NOWATER") == null)
+        // A Mog House is a room with no water, and its floor sits close above the model's lowest point, so the
+        // plane came up to the character's neck.
+        // A zone whose own water models were placed (ZoneLoader.WaterNodeName) needs no stand-in.
+        bool realWater = zone.FindChild(ZoneLoader.WaterNodeName, false, false) is not null;
+        if (System.Environment.GetEnvironmentVariable("VELLICHOR_NOWATER") == null && mogHouse == 0 && !realWater)
         {
             var wc = b.GetCenter();
             _water = new MeshInstance3D
             {
                 Mesh = new PlaneMesh { Size = new Vector2(b.Size.X, b.Size.Z) },
                 Position = new Vector3(wc.X, b.Position.Y + 3f, wc.Z),
-                MaterialOverride = new StandardMaterial3D
-                {
-                    AlbedoColor = new Color(0.12f, 0.26f, 0.38f, 0.78f),
-                    Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-                    Metallic = 0.7f, Roughness = 0.06f,   // smooth+metallic -> reflects the sky (reads as water)
-                    CullMode = BaseMaterial3D.CullModeEnum.Disabled,
-                },
+                MaterialOverride = ZoneLoader.WaterMaterial(),
             };
             AddChild(_water);
         }
@@ -4932,7 +7660,8 @@ public partial class Main : Node3D
         // World: the server-reported zone id drives geometry, entities stream in, and the local
         // character is player-controlled with a follow camera. Works for live (_bridge.State) and
         // offline (_localState) alike.
-        if (_pendingGroundSnap > 0 && --_pendingGroundSnap == 0) SettlePlayerOnGround();
+        AttachColliderCells();
+        if (_pendingGroundSnap > 0 && !_zoneLoadInFlight && --_pendingGroundSnap == 0) SettlePlayerOnGround();
         PerfTick(delta);
         // VELLICHOR_MAP=1 opens the zone map once the zone and player exist, for offline capture.
         if (_mapDemo && _map is not null && _playerBody is not null && !_map.Visible)
@@ -4951,17 +7680,57 @@ public partial class Main : Node3D
         ZoneTestTick();
         NpcTestTick();
         FxTestTick();
+        TintTestTick();
         TotTestTick();
+        Vellichor.Controls.ClientSettings.ReloadIfChanged();
+        GraphicsTick();
         if (_skyTest && _sky is not null && ActiveState is not null) { _skyTest = false; SkySelfTest(); }
 
         var ws = ActiveState;
         if (ws is not null)
         {
             int zid = ws.ZoneId;
-            if (zid > 0 && zid != _loadedZone) LoadZoneById(zid);
+            if (zid > 0 && (zid != _loadedZone || ws.MogHouseModel != _requestedMogHouse)) LoadZoneById(zid, ws.MogHouseModel, background: true);
             _entityRenderer?.Update(ws, GetProcessDeltaTime());
             _sky?.Update(ws);
             ZoneMessageTick(ws);
+            EventTick(ws);
+            AutoSortTick(ws);
+            EntityResyncTick(ws);
+            if (ws.PartyMembers.Count != _lastPartyCount) { _lastPartyCount = ws.PartyMembers.Count; GD.Print($"[party] roster {_lastPartyCount} member(s)"); }
+            if (ws.PartyMapPositions.Count != _lastPartyPosCount) { _lastPartyPosCount = ws.PartyMapPositions.Count; GD.Print($"[map] party positions {_lastPartyPosCount}"); }
+            if (ws.JobEmotes != _lastJobEmotes) { _lastJobEmotes = ws.JobEmotes; GD.Print($"[emotes] job emotes 0x{ws.JobEmotes:X}, chairs 0x{ws.ChairEmotes:X}"); }
+            if (ws.Alliance.Count != _lastGroupCount) { _lastGroupCount = ws.Alliance.Count; GD.Print($"[party] group table {_lastGroupCount} entr{(_lastGroupCount == 1 ? "y" : "ies")}"); }
+            // A finished synthesis goes in the history the Synthesis menu shows (the server keeps none).
+            if (ws.SynthResult >= 0 && ws.SynthResult != _lastSynthResult)
+            {
+                _lastSynthResult = ws.SynthResult;
+                Vellichor.Controls.SynthLog.Record(ws.SynthItemNo, ws.SynthResult == 0);
+                GD.Print($"[synth] logged {(ws.SynthResult == 0 ? "success" : "failure")} item {ws.SynthItemNo}");
+            }
+            // Each delivery-box reply, as command/slot/result, so a session log shows what the server did.
+            if (ws.DboxResult != _lastDboxResult)
+            {
+                _lastDboxResult = ws.DboxResult;
+                int r = ws.DboxResult;
+                GD.Print($"[delivery] reply cmd 0x{(r >> 16) & 0xFF:X2} slot {(sbyte)((r >> 8) & 0xFF)} result 0x{r & 0xFF:X2}");
+            }
+            string boxNow = string.Join(",", System.Linq.Enumerable.Select(ws.DboxIn, d => d.Item));
+            if (boxNow != _lastDboxIn) { _lastDboxIn = boxNow; GD.Print($"[delivery] incoming box items {boxNow}"); }
+            // Someone jumped (0x11E): play the jump clip on them, or on us.
+            if (ws.JumpSeq != _lastJumpSeq)
+            {
+                _lastJumpSeq = ws.JumpSeq;
+                ushort ji = ws.LastJumpIndex;
+                if (ji == ws.MyIndex) PlayerAction("jmp");
+                else
+                    foreach (var je in System.Linq.Enumerable.ToArray(ws.Entities.Values))
+                        if (je.Index == ji) { _entityRenderer?.PlayAction(je.Id, "jmp"); break; }
+                GD.Print($"[jump] index {ji}{(ji == ws.MyIndex ? " (us), clip " + _playerClip : "")}");
+            }
+            // A Check on the open delivery box reported new parcels: pull them into free slots.
+            if (ws.DboxNewCount > 0) { int n = ws.DboxNewCount; ws.DboxNewCount = -1; _bridge?.PullNewDeliveries(n); GD.Print($"[delivery] pulling {n} new parcel(s)"); }
+            else if (ws.DboxNewCount == 0) ws.DboxNewCount = -1;
 
             // In-world HUD: create once we're in world, update every frame (headless-observe skips it unless
             // VELLICHOR_LIVEPLAY asks for the full play loop so the HUD + character can be captured live).
@@ -4970,8 +7739,8 @@ public partial class Main : Node3D
                 if (_hud is null)
                 {
                     _hud = new Vellichor.UI.GameHud();
-                    _hud.OnSend = (mode, msg) => _bridge?.SendChat(mode, msg); // live send (flagged for test)
-                    _hud.OnTell = (name, msg) => _bridge?.SendTell(name, msg); // /tell name msg
+                    _hud.OnLine = line => RunMacroLine(line);
+                    _hud.SetMinimapArt(_zoneArt, _zoneArtWorld);
                     _hud.OnLogout = () => RequestQuit("logout button");
                     // The hotbar fires the same RunMacro the Ctrl/Alt number keys do, so a slot behaves
                     // identically whether it is clicked or keyed.
@@ -4982,33 +7751,37 @@ public partial class Main : Node3D
                     EnsureMenus();
                     if (System.Environment.GetEnvironmentVariable("VELLICHOR_HUDEDIT") == "1")
                         Callable.From(() => _hud!.ToggleHudEdit()).CallDeferred(); // demo: show edit handles once HUD exists
-                    // Load Windower/Ashita addons from addons/ + plugins/ once we're in world (opt-in via
-                    // VELLICHOR_ADDONS=1 so normal sessions aren't affected by dropped-in addons until asked).
-                    if (_addons is null && System.Environment.GetEnvironmentVariable("VELLICHOR_ADDONS") == "1")
+                    // Load Windower/Ashita addons from addons/ + plugins/ once we're in world, when the
+                    // player turned them on (login screen checkbox, or the addons category in Settings).
+                    if (_addons is null && Vellichor.Controls.ClientSettings.GetBool(Vellichor.Controls.ClientSettings.KeyAddons, false))
                     {
                         _addons = new Vellichor.Addon.AddonLoader(() => ActiveState);
                         // Wire packet injection: outgoing -> the connection, incoming -> the parser dispatch.
-                        Vellichor.Addon.AddonBridge.InjectOutgoing = (id, data) => _bridge?.InjectRaw(data);
+                        Vellichor.Addon.AddonBridge.InjectOutgoing = (id, data) => _bridge?.InjectRaw(id, data);
+                        if (GetNodeOrNull("AddonText") is null) AddChild(new Vellichor.Addon.TextLayer { Name = "AddonText" });
                         Vellichor.Addon.AddonBridge.InjectIncoming = (id, data) =>
                         { if (ActiveState is { } gs) XiHeadless.Game.PacketParsers.Dispatch(id, data, gs); };
                         Vellichor.Addon.AddonBridge.Equip = (es, invs, bag) => _bridge?.EquipItem((byte)es, (byte)invs, (byte)bag);
                         // windower.chat.input goes through the same line parser a typed command uses, so
                         // /p, /sh, /l and auto-translate tokens behave identically for addons and humans.
-                        Vellichor.Addon.AddonBridge.ChatInput = line => RunMacroLine(line);
+                        Vellichor.Addon.AddonBridge.ChatInput = line => RunMacroLine(line, injected: true);
                         int loaded = _addons.LoadAll();
                         GD.Print($"[addon] loader: {loaded} addon(s) active");
                     }
                 }
                 _hud.Update(ws, _playerBody?.Position ?? SelfToGodot(ws));
                 _addons?.Tick(); // run each addon's prerender handlers this frame
+                TypedLineTestTick(ws);
+                PeriodicShotTick();
                 if (ActiveState is { } addonWs) AddonLifecycle(addonWs);
                 // Enter (edge-detected): release an active event, else talk to a targeted NPC, else open chat.
                 bool enterDown = Input.IsKeyPressed(Key.Enter);
                 if (enterDown && !_enterWasDown && !_hud.ChatFocused && _menus?.AnyOpen != true)
                 {
                     if (ws.SellConfirmReady) ConfirmSellCmd(); // sell-confirm prompt
+                    else if (AdvanceEventVm(ws)) { }
                     else if (ws.EventActive) EndCurrentEvent(ws);
-                    else if (TargetedNpc(ws) is { } npc) { _bridge?.TalkTo(npc.Id, npc.Index); GD.Print($"[action] talk to {npc.Name}"); }
+                    else if (TargetedNpc(ws) is { } npc) TalkToNpc(ws, npc);
                     else _hud.FocusChat();
                 }
                 _enterWasDown = enterDown;
@@ -5053,6 +7826,9 @@ public partial class Main : Node3D
                                 : $" [{e.Name}:eq race={e.Look.Race} body={e.Look.Body}]";
                             shown++;
                         }
+                        // Entities the server says are resting, sitting or in a chair, so a session log can show them.
+                        foreach (var e in System.Linq.Enumerable.ToArray(wsd.Entities.Values))
+                            if (e.Animation is 33 or 47 or (>= 63 and <= 83)) looks += $" seated:{e.Name}({e.Animation},{_entityRenderer?.ClipOf(e.Id) ?? "-"})";
                     }
                     catch { }
                 }
@@ -5089,6 +7865,9 @@ public partial class Main : Node3D
                     GD.Print($"[live-state] {wsd.MyName} job={wsd.MainJob}/{wsd.MainJobLevel} sub={wsd.SubJob}/{wsd.SubJobLevel} gil={wsd.Gil} hp={wsd.Hp}/{wsd.MaxHp} mp={wsd.Mp}/{wsd.MaxMp} tp={wsd.Tp} inv={inv} equipped={eq} spells={spellBits}");
                     GD.Print($"[live-state] inv: {string.Join(" ", items)}");
                     GD.Print($"[live-state] equip: {string.Join(" ", eqs)}");
+                    // The zones-visited bitmap (0x008) lands with the rest of the zone-in burst.
+                    GD.Print($"[live-state] zones visited: {wsd.ZonesVisited.Count}"
+                             + (wsd.ZonesVisited.Count > 0 ? $" e.g. {string.Join(",", System.Linq.Enumerable.Take(System.Linq.Enumerable.OrderBy(wsd.ZonesVisited, z => z), 12))}" : ""));
                 }
 
                 // VELLICHOR_HOUR in a LIVE session, so the sky can be put in daylight for inspection instead
@@ -5119,12 +7898,38 @@ public partial class Main : Node3D
                 if (_liveElapsed > 6 && wsd is not null
                     && System.Environment.GetEnvironmentVariable("VELLICHOR_AUTOENGAGE") is not null)
                 {
+                    // Dead (status 3): a staged run that lost its last fight logs in dead, and nothing engages a corpse's
+                    // owner. Return to the home point once, as the death menu's last entry does.
+                    if (wsd.ServerStatus == 3 && !_autoHomepointed)
+                    {
+                        _autoHomepointed = true;
+                        _bridge.Homepoint(wsd.MyId, wsd.MyIndex);
+                        GD.Print("[autoengage] dead at login: returning to the home point");
+                    }
+                    // The mob we were fighting died or left: drop it for the session and pick the next one.
+                    // Staying on it kept the harness attacking the corpse ("You cannot attack that target").
+                    if (_autoEngaged && (!wsd.Entities.TryGetValue(wsd.CurrentTargetId, out var cur) || (cur.TypeKnown && cur.Hpp == 0)))
+                    {
+                        _engageRefused[wsd.CurrentTargetId] = 99;
+                        _autoEngaged = false;
+                        GD.Print("[autoengage] target down, choosing the next");
+                    }
                     XiHeadless.Game.Entity? mob = null; float bd = 1e9f;
                     try
                     {
                         foreach (var e in System.Linq.Enumerable.ToArray(wsd.Entities.Values))
                         {
-                            if (e.Id == wsd.MyId || !e.IsMob) continue;
+                            // Hpp reads 0 until the server's first HP update, so only a known type means dead.
+                            if (e.Id == wsd.MyId || !e.IsMob || (e.TypeKnown && e.Hpp == 0)) continue;
+                            // An unnamed entity in the mob id range is a zone helper (outposts, hidden event
+                            // NPCs) that the server refuses to let us attack; picking it stalled every run.
+                            if (string.IsNullOrEmpty(e.Name)) continue;
+                            // VELLICHOR_ENGAGE_NAME picks a kind of monster (a longer fight shows more swings).
+                            if (System.Environment.GetEnvironmentVariable("VELLICHOR_ENGAGE_NAME") is { Length: > 0 } want
+                                && !e.Name.Contains(want, System.StringComparison.OrdinalIgnoreCase)) continue;
+                            // A target the server refused several times (dead, claimed, despawning) is dropped
+                            // for the session; one run asked for the same dead bee for its whole length.
+                            if (_engageRefused.TryGetValue(e.Id, out var refused) && refused >= 4) continue;
                             // Once engaged, stay on the mob we picked instead of re-choosing the nearest.
                             if (_autoEngaged && e.Id != wsd.CurrentTargetId) continue;
                             float d = new Vector3(e.X - wsd.X, e.Y - wsd.Y, e.Z - wsd.Z).Length();
@@ -5144,6 +7949,7 @@ public partial class Main : Node3D
                         // Walk into melee and stay there; swings need contact range even though engaging
                         // does not.
                         _navTarget = bd > 2.5f ? new Vector3(-m.X, EntityRenderer.YSign * m.Y, m.Z) : null;
+                        _navStop = MeleeReach;
 
                         // Engaged is what the SERVER says (0x037 status 1), not what we sent. Engage range is
                         // 30y (player_controller.cpp), but the request is refused with "You must wait longer
@@ -5158,14 +7964,36 @@ public partial class Main : Node3D
                             _bridge.SendCheck(m.Id, m.Index);   // /check once, after the engage has taken
                             GD.Print($"[autoengage] ENGAGED '{m.Name}' (0x{m.Id:X}) at {bd:0}y, server status={wsd.ServerStatus}");
                         }
+                        // Test hook: VELLICHOR_ENGAGE_WS=<weapon skill id> uses it once TP allows, in melee range.
+                        else if (engagedNow && bd < 3f && wsd.Tp >= 1000 && _liveElapsed - _lastWsTry > 3
+                                 && ushort.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_ENGAGE_WS"), out var engageWs))
+                        {
+                            _lastWsTry = _liveElapsed;
+                            UseWeaponskill(engageWs, m.Id);
+                        }
                         else if (!engagedNow && bd < 25f && _liveElapsed - _lastEngageTry > 1.5)
                         {
                             _lastEngageTry = _liveElapsed;
                             _autoEngaged = false;
+                            // Count it as refused only if the server said so since the last request; weapon
+                            // delay alone ("You must wait longer") can take several retries on a good target.
+                            if (ChatSince(wsd, _engageChatSeq, "cannot attack that target"))
+                                _engageRefused[m.Id] = (_engageRefused.TryGetValue(m.Id, out var nRef) ? nRef : 0) + 1;
+                            _engageChatSeq = wsd.ChatSeq;
                             wsd.FaceEntity(m.Id);
                             _bridge.EngageTarget(m.Id, wsd.TargidOf(m.Id), true);
                             GD.Print($"[autoengage] engage request -> '{m.Name}' (0x{m.Id:X}) at {bd:0}y (status={wsd.ServerStatus})");
                         }
+                    }
+                    // Nothing in the server's entity range (a zone line, a cleared camp): roam 40 yalms in a new
+                    // direction every 12 s until a mob shows up, so a staged run is not wasted standing still.
+                    else if (_playerBody is { } rb && _liveElapsed - _lastRoam > 12)
+                    {
+                        _lastRoam = _liveElapsed;
+                        float a = (float)System.Random.Shared.NextDouble() * Mathf.Tau;
+                        _navTarget = rb.Position + new Vector3(Mathf.Cos(a), 0, Mathf.Sin(a)) * 40f;
+                        _navStop = 1f;
+                        GD.Print($"[autoengage] no mob in range, roaming toward {_navTarget.Value.X:0},{_navTarget.Value.Z:0}");
                     }
                 }
             }
@@ -5177,7 +8005,11 @@ public partial class Main : Node3D
                 // leave a stuck session). Harmless if we weren't engaged.
                 if (_autoEngaged && _bridge.State is { CurrentTargetId: var tid and not 0 } st
                     && st.Entities.TryGetValue(tid, out var te)) _bridge.EngageTarget(te.Id, te.Index, false);
-                GD.Print($"[live] observe done: {_bridge.Status}; entities={_bridge.State?.Entities.Count ?? 0}. graceful logout (~40s)...");
+                // The zone as it is now, not the login status string, which still named the zone we logged
+                // into after a run had crossed a line. "IN ZONE" stays: live.sh's pass check looks for it.
+                var od = _bridge.State;
+                string where = od is null ? _bridge.Status : $"IN ZONE {od.ZoneId} as '{od.MyName}'";
+                GD.Print($"[live] observe done: {where}; entities={od?.Entities.Count ?? 0}. graceful logout (~40s)...");
                 _bridge.Shutdown();
                 GD.Print("[live] logged out cleanly.");
                 GetTree().Quit();
@@ -5279,7 +8111,8 @@ public partial class Main : Node3D
             }
             Vellichor.Dat.InstallLocator.SaveConfiguredPath(dir);
             _corpusDir = dir;
-            _dat = new Vellichor.Dat.DatArchive(_corpusDir);
+            Vellichor.Render.SoundEffects.InstallDir = _corpusDir;
+            _dat = OpenDat(_corpusDir);
             GD.Print($"[install] FFXI data set: {_corpusDir} (saved to {Vellichor.Dat.InstallLocator.SettingsPath})");
             dlg.QueueFree();
         };

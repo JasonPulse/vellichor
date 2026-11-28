@@ -5,7 +5,7 @@ using XiHeadless.Game;
 
 namespace Vellichor.UI.Menus;
 
-/// Top-level menu — the retail main menu structure. Each row drills into a submenu.
+/// Top-level menu, the retail main menu structure. Each row drills into a submenu.
 public partial class MainMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
@@ -18,12 +18,15 @@ public partial class MainMenu : MenuPanel
         new MenuEntry("Equipment", () => Manager.Open(new EquipmentMenu(_ctx))),
         new MenuEntry("Party",     () => Manager.Open(new PartyMenu(_ctx))),
         new MenuEntry("Emotes",    () => Manager.Open(new EmotesMenu(_ctx))),
+        new MenuEntry("Blacklist", () => Manager.Open(new BlacklistMenu(_ctx))),
         new MenuEntry("Auto-translate", () => Manager.Open(new AutoTranslateMenu(_ctx))),
         new MenuEntry("Trade",     () => Manager.Open(new TradeMenu(_ctx))),
         new MenuEntry("Key items", () => Manager.Open(new KeyItemsMenu(_ctx))),
         new MenuEntry("Currencies",() => Manager.Open(new CurrenciesMenu(_ctx))),
         new MenuEntry("Treasure pool", () => Manager.Open(new TreasurePoolMenu(_ctx))),
         new MenuEntry("Guild shop", () => { _ctx.GuildRequest(true); Manager.Open(new GuildShopMenu(_ctx)); }),
+        new MenuEntry("Missions",  () => Manager.Open(new MissionsMenu(_ctx))),
+        new MenuEntry("Quests",    () => Manager.Open(new QuestsMenu(_ctx))),
         new MenuEntry("Records of Eminence", () => Manager.Open(new RoeMenu(_ctx))),
         new MenuEntry("Macros",    () => Manager.Open(new MacrosMenu(_ctx))),
         new MenuEntry("Bazaar",    () => Manager.Open(new BazaarMenu(_ctx))),
@@ -33,12 +36,14 @@ public partial class MainMenu : MenuPanel
         new MenuEntry("Job points",() => { _ctx.RequestJobPoints(); Manager.Open(new JobPointsMenu(_ctx)); }),
         new MenuEntry("Job change",() => Manager.Open(new JobChangeMenu(_ctx))),
         new MenuEntry("Delivery",  () => Manager.Open(new DeliveryMenu(_ctx))),
+        new MenuEntry("Mog House", () => Manager.Open(new MogHouseMenu(_ctx))),
         new MenuEntry("Linkshell", () => Manager.Open(new LinkshellMenu(_ctx))),
         new MenuEntry("Widescan",  () => Manager.Open(new WidescanMenu(_ctx))),
         new MenuEntry("Effects",   () => Manager.Open(new StatusEffectsMenu(_ctx))),
         new MenuEntry("Recast",    () => Manager.Open(new RecastMenu(_ctx))),
         new MenuEntry("Mounts",    () => Manager.Open(new MountsMenu(_ctx))),
         new MenuEntry("Synthesis", () => Manager.Open(new SynthesisMenu(_ctx))),
+        new MenuEntry("Recipes",   () => Manager.Open(new RecipesMenu(_ctx))),
         new MenuEntry("Conquest",  () => Manager.Open(new ConquestMenu(_ctx))),
         new MenuEntry("Gathering", () => Manager.Open(new GatheringMenu(_ctx))),
         new MenuEntry("World map", () => Manager.Open(new WorldMapMenu(_ctx))),
@@ -52,30 +57,57 @@ public partial class MainMenu : MenuPanel
 public partial class MagicMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
-    public MagicMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Magic"; }
+    private readonly byte _group;   // 0 = the category list; otherwise the spells of that group
+    private readonly string _name;
+    public MagicMenu(MenuContext ctx, byte group = 0, string name = "Magic")
+    { _ctx = ctx; _group = group; _name = name; TitleText = name; }
+    protected override bool LiveRefresh => true;
     protected override void Populate()
     {
         var ws = _ctx.State();
         var list = new List<MenuEntry>();
-        if (ws is not null)
-            foreach (var kv in GameData.Spells)
+        if (_group == 0)
+        {
+            // Retail's category page: a category shows once the character knows a spell in it.
+            foreach (var (group, name) in GameData.MagicCategories)
             {
-                if (!ws.KnowsSpell(kv.Key)) continue;
-                ushort id = kv.Key;
+                int known = ws is null ? 0 : KnownIn(ws, group).Count();
+                if (known == 0) continue;
+                byte g = group; string n = name;
+                list.Add(new MenuEntry($"{name} ({known})", () => Manager.Open(new MagicMenu(_ctx, g, n))));
+            }
+            // Blue Magic's set spells, from 0x044, when BLU is the main or support job.
+            if (ws is not null && (ws.MainJob == 16 || ws.SubJob == 16))
+                list.Add(new MenuEntry($"Set Spells ({ws.BluSetSpells.Count(b => b != 0)}/20)", () => Manager.Open(new BluSetSpellsMenu(_ctx))));
+            if (list.Count == 0) list.Add(new MenuEntry("(no spells known yet)").Off());
+            SetEntries(list);
+            SetTitle("Magic");
+            return;
+        }
+        if (ws is not null)
+            foreach (ushort id in KnownIn(ws, _group))
+            {
+                string spell = GameData.Spells[id];
                 // Ally-targetable spells (party/alliance/other-player bits) open a sub-target picker so you
                 // can choose who to buff/heal; enemy/self-only spells cast straight on the current target/self.
                 bool ally = GameData.SpellTargetsAlly(id);
-                list.Add(new MenuEntry(kv.Value, () =>
+                list.Add(new MenuEntry(spell, () =>
                 {
-                    if (ally) Manager.Open(new SubTargetMenu(_ctx, id, kv.Value));
+                    if (ally) { ushort sp = id; Manager.Open(new SubTargetMenu(_ctx, spell, t => _ctx.CastSpellOn(sp, t))); }
                     else { _ctx.CastSpell(id); Manager.CloseAll(); }
                 }));
             }
         list.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
-        if (list.Count == 0)
-            list.Add(new MenuEntry("(no spells known — cast a spell in-game to populate)").Off());
+        if (list.Count == 0) list.Add(new MenuEntry("(none known)").Off());
         SetEntries(list);
-        SetTitle($"Magic  ({list.Count(e => e.Enabled)} known)");
+        SetTitle($"{_name}  ({list.Count(e => e.Enabled)} known)");
+    }
+
+    internal static IEnumerable<ushort> KnownIn(XiHeadless.Game.WorldState ws, byte group)
+    {
+        foreach (var kv in GameData.Spells)
+            if (ws.KnowsSpell(kv.Key) && GameData.SpellGroups.TryGetValue(kv.Key, out var g) && g == group)
+                yield return kv.Key;
     }
 }
 
@@ -83,36 +115,72 @@ public partial class MagicMenu : MenuPanel
 /// spell on the chosen entity. Out-of-zone members are shown greyed (can't be targeted).
 public partial class SubTargetMenu : MenuPanel
 {
+    /// Who the cursor offers, as retail's tokens do: <stpc> players (you, the party, players nearby),
+    /// <stnpc> NPCs and monsters nearby, <st> both.
+    public enum Scope { Players, Others, All }
+
+    private const float Reach = 30f;   // yalms; farther entities are not offered
     private readonly MenuContext _ctx;
-    private readonly ushort _spellId;
-    private readonly string _spellName;
-    public SubTargetMenu(MenuContext ctx, ushort spellId, string spellName)
-    { _ctx = ctx; _spellId = spellId; _spellName = spellName; TitleText = "Target"; }
+    private readonly string _actionName;
+    private readonly System.Action<uint> _act;
+    private readonly Scope _scope;
+    public SubTargetMenu(MenuContext ctx, string actionName, System.Action<uint> act, Scope scope = Scope.Players)
+    { _ctx = ctx; _actionName = actionName; _act = act; _scope = scope; TitleText = "Target"; }
+
+    /// The scope a target token asks for, or null when it is not a sub-target token.
+    public static Scope? ScopeFor(string token) => token switch
+    {
+        "<st>" => Scope.All, "<stpc>" => Scope.Players, "<stnpc>" => Scope.Others, _ => null,
+    };
+
     protected override void Populate()
     {
         var ws = _ctx.State();
         var list = new List<MenuEntry>();
         if (ws is not null)
         {
-            uint selfId = ws.MyId; ushort sid = _spellId;
-            list.Add(new MenuEntry($"{(string.IsNullOrEmpty(ws.MyName) ? "You" : ws.MyName)}  (you)",
-                () => { _ctx.CastSpellOn(sid, selfId); Manager.CloseAll(); }));
-            var members = System.Array.Empty<XiHeadless.Game.PartyMember>();
-            try { members = System.Linq.Enumerable.ToArray(ws.PartyMembers.Values); } catch { }
-            foreach (var m in members)
+            System.Action<uint> act = _act;
+            if (_scope != Scope.Others)
             {
-                if (m.Id == ws.MyId) continue;
-                bool inZone = m.Zone == 0 && ws.Entities.ContainsKey(m.Id);
-                string nm = ws.Entities.TryGetValue(m.Id, out var e) && !string.IsNullOrEmpty(e.Name) ? e.Name : $"Member {(m.Id & 0xFFF):X}";
-                uint mid = m.Id;
-                var entry = new MenuEntry($"{nm}   {m.Hpp}%{(inZone ? "" : "  (away)")}",
-                    () => { _ctx.CastSpellOn(sid, mid); Manager.CloseAll(); });
-                if (!inZone) entry.Off();
-                list.Add(entry);
+                uint selfId = ws.MyId;
+                list.Add(new MenuEntry($"{(string.IsNullOrEmpty(ws.MyName) ? "You" : ws.MyName)}  (you)",
+                    () => { act(selfId); Manager.CloseAll(); }));
+                var members = System.Array.Empty<XiHeadless.Game.PartyMember>();
+                try { members = System.Linq.Enumerable.ToArray(ws.PartyMembers.Values); } catch { }
+                foreach (var m in members)
+                {
+                    if (m.Id == ws.MyId) continue;
+                    bool inZone = m.Zone == 0 && ws.Entities.ContainsKey(m.Id);
+                    string nm = ws.Entities.TryGetValue(m.Id, out var e) && !string.IsNullOrEmpty(e.Name) ? e.Name : $"Member {(m.Id & 0xFFF):X}";
+                    uint mid = m.Id;
+                    var entry = new MenuEntry($"{nm}   {m.Hpp}%{(inZone ? "" : "  (away)")}",
+                        () => { act(mid); Manager.CloseAll(); });
+                    if (!inZone) entry.Off();
+                    list.Add(entry);
+                }
+            }
+            // Everyone else in reach, nearest first: players for <stpc>, NPCs and monsters for <stnpc>.
+            var near = new List<(XiHeadless.Game.Entity e, float d)>();
+            XiHeadless.Game.Entity[] ents = System.Array.Empty<XiHeadless.Game.Entity>();
+            try { ents = System.Linq.Enumerable.ToArray(ws.Entities.Values); } catch { }
+            foreach (var e in ents)
+            {
+                if (e.Id == ws.MyId || ws.PartyMembers.ContainsKey(e.Id) || string.IsNullOrEmpty(e.Name)) continue;
+                bool wanted = _scope == Scope.All || (_scope == Scope.Players) == e.IsPc;
+                if (!wanted) continue;
+                float d = (float)System.Math.Sqrt((e.X - ws.X) * (e.X - ws.X) + (e.Z - ws.Z) * (e.Z - ws.Z));
+                if (d <= Reach) near.Add((e, d));
+            }
+            near.Sort((a, b) => a.d.CompareTo(b.d));
+            foreach (var (e, d) in near)
+            {
+                uint id = e.Id;
+                list.Add(new MenuEntry($"{e.Name.Replace('_', ' ')}   {d:0}y", () => { act(id); Manager.CloseAll(); }));
             }
         }
+        if (list.Count == 0) list.Add(new MenuEntry("(nobody in reach)").Off());
         SetEntries(list);
-        SetTitle($"{_spellName} on...");
+        SetTitle($"{_actionName} on...");
     }
 }
 
@@ -122,6 +190,7 @@ public partial class AbilitiesMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
     public AbilitiesMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Abilities"; }
+    protected override bool LiveRefresh => true;
     protected override bool UseDetail => true;
     protected override void Populate()
     {
@@ -168,8 +237,11 @@ public partial class AbilitiesMenu : MenuPanel
         list.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
         if (list.Count == 0)
             list.Add(new MenuEntry("(no job abilities at this job/level)").Off());
+        // Retail keeps the pet controls on their own page (Ctrl+B) rather than in with everything else.
+        list.Insert(0, new MenuEntry("Pet Command", () => Manager.Open(new PetCommandMenu(_ctx))));
+        list.Add(new MenuEntry("Job Traits...", () => Manager.Open(new JobTraitsMenu(_ctx))));
         SetEntries(list);
-        SetTitle($"Abilities  ({list.Count(e => e.Enabled)})");
+        SetTitle($"Abilities  ({list.Count(e => e.Enabled) - 1})");
     }
 
     private static string AbilityDetail(string name, XiHeadless.Game.AbilityInfo ai)
@@ -179,12 +251,76 @@ public partial class AbilitiesMenu : MenuPanel
     }
 }
 
+/// Job traits: the passive bonuses the server says this character has (0x0AC Traits bitmap), by name.
+/// Display only; traits are not used, they just apply.
+/// Retail's Abilities > Pet Command: the subset of job abilities that order a pet about, rather than the
+/// whole ability list. The ids are the server's own abilities table for the four pet jobs; the page still
+/// filters by what the character actually knows, so it is empty on a job without a pet.
+public partial class PetCommandMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public PetCommandMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Pet Command"; }
+    protected override bool LiveRefresh => true;
+
+    /// Beastmaster, Dragoon, Summoner and Puppetmaster pet controls, by ability id.
+    internal static readonly ushort[] Commands =
+    {
+        69, 70, 78, 73, 72, 251, 71, 225, 281, 282, // BST: Fight, Heel, Reward, Stay, Sic (charmed pet),
+                                                    // Ready (jug pet), Leave, Snarl, Spur, Run Wild
+        29, 61, 87, 80,                             // DRG: Spirit Surge, Call Wyvern, Dismiss, Spirit Link
+        88, 89, 90, 250,                            // SMN: Assault, Retreat, Release, Avatar's Favor
+        136, 138, 139, 140, 137, 180, 266,          // PUP: Activate, Deploy, Deactivate, Retrieve, Repair, Ventriloquy, Tactical Switch
+    };
+
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is not null)
+            foreach (var id in Commands)
+            {
+                // Same test the Abilities page uses: the server's own list of what this character knows.
+                if (ws.KnownAbilityBits.Length > 0 ? !ws.KnowsAbility(id) : true) continue;
+                ushort aid = id;
+                // Same name source as the Abilities page: the generated Ability enum, not
+                // ability_names.json, which is a different id space.
+                string nm = MenuNames.Ability(id, ((XiHeadless.Game.Ability)id).ToString());
+                list.Add(new MenuEntry(nm, () => { _ctx.UseAbility(aid); Manager.CloseAll(); }));
+            }
+        if (list.Count == 0) list.Add(new MenuEntry("(this job has no pet commands)").Off());
+        SetEntries(list);
+        SetTitle($"Pet Command  ({list.Count})");
+    }
+}
+
+public partial class JobTraitsMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public JobTraitsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Job Traits"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is not null)
+            for (int id = 1; id < ws.KnownTraitBits.Length * 8; id++)
+                if (ws.KnowsTrait(id))
+                    list.Add(new MenuEntry(GameData.Traits.TryGetValue((ushort)id, out var n) ? n : $"Trait {id}").Off());
+        list.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
+        if (list.Count == 0)
+            list.Add(new MenuEntry(ws is null || ws.KnownTraitBits.Length == 0 ? "(traits not received yet)" : "(no job traits)").Off());
+        SetEntries(list);
+        SetTitle($"Job Traits  ({(ws?.KnownTraitBits.Length > 0 ? list.Count(e => !e.Label.StartsWith('(')) : 0)})");
+    }
+}
+
 /// Weapon skills usable with the equipped weapon: filtered by the weapon's skill category and the
 /// character's skill level; greyed out until TP >= 1000. Confirm fires the WS on the current target.
 public partial class WeaponSkillsMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
     public WeaponSkillsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Weapon Skills"; }
+    protected override bool LiveRefresh => true;
     protected override bool UseDetail => true;
     protected override void Populate()
     {
@@ -261,6 +397,7 @@ public partial class ItemsMenu : MenuPanel
     private readonly MenuContext _ctx;
     private readonly byte _container;
     public ItemsMenu(MenuContext ctx, byte container = 0) { _ctx = ctx; _container = container; TitleText = "Items"; }
+    protected override bool LiveRefresh => true;   // the bag listing can land after the window opens
     protected override bool UseDetail => true;
     protected override void Populate()
     {
@@ -272,6 +409,16 @@ public partial class ItemsMenu : MenuPanel
         byte thisBag = _container;
         list.Add(new MenuEntry("Sort / merge stacks", () => { _ctx.SortBag(thisBag); Manager.Back(); },
             "[b]Sort this bag[/b]\n\nMerges partial stacks and compacts the container (server-side)."));
+        if (_container == 0)
+        {
+            // Retail's Sort Auto / Sort Manual: auto sorts the inventory whenever an item arrives.
+            bool auto = Vellichor.Controls.ClientSettings.GetInt("misc.auto_sort_inventory", 0) == 1;
+            list.Add(new MenuEntry(auto ? "Sort: Auto  (Enter for manual)" : "Sort: Manual  (Enter for auto)", () =>
+            {
+                Vellichor.Controls.ClientSettings.Set("misc.auto_sort_inventory", auto ? "0" : "1");
+                Populate();
+            }, "[b]Sort Auto / Sort Manual[/b]\n\nAuto sorts the inventory each time an item arrives."));
+        }
         int items = 0;
         if (ws is not null)
             try
@@ -363,6 +510,7 @@ public partial class ContainersMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
     public ContainersMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Bags"; }
+    protected override bool LiveRefresh => true;
     protected override void Populate()
     {
         var ws = _ctx.State();
@@ -439,6 +587,7 @@ public partial class EquipmentMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
     public EquipmentMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Equipment"; }
+    protected override bool LiveRefresh => true;
     protected override bool UseDetail => true;
     protected override void Populate()
     {
@@ -448,13 +597,17 @@ public partial class EquipmentMenu : MenuPanel
             new("Gear sets...", () => Manager.Open(new GearSetsMenu(_ctx)),
                 "[b]Gear sets[/b]\n\nSave the current outfit to a numbered set and re-equip it in one step."),
         };
+        // Retail's PUP equipment screen has a Master page (this one) and an Automaton page.
+        if (ws is not null && (ws.MainJob == 18 || ws.SubJob == 18))
+            list.Add(new MenuEntry("Automaton...", () => Manager.Open(new AutomatonMenu(_ctx)),
+                "[b]Automaton[/b]\n\nThe automaton's head, frame, attachments and stats."));
         if (ws is not null)
             for (int slot = 0; slot < 16; slot++)
             {
                 ushort itemId = ws.EquippedItemId(slot);
-                string name = itemId == 0 ? "—" : GameData.ItemName(itemId);
+                string name = itemId == 0 ? "(empty)" : GameData.ItemName(itemId);
                 int s = slot;
-                list.Add(new MenuEntry($"{GameData.SlotName[slot],-6}  {name}",
+                list.Add(new MenuEntry($"{GameData.SlotName[slot]}: {name}",
                     () => Manager.Open(new SlotEquipMenu(_ctx, s)), SlotDetail(slot, itemId)));
             }
         else list.Add(new MenuEntry("(equipment not yet received)").Off());
@@ -464,7 +617,7 @@ public partial class EquipmentMenu : MenuPanel
 
     private static string SlotDetail(int slot, ushort itemId)
     {
-        if (itemId == 0) return $"[b]{GameData.SlotName[slot]}[/b]\n[color=#aaa](empty — select to equip)[/color]";
+        if (itemId == 0) return $"[b]{GameData.SlotName[slot]}[/b]\n[color=#aaa](empty, select to equip)[/color]";
         var i = GameData.Items.TryGetValue(itemId, out var ii) ? ii : new GameData.ItemInfo(GameData.ItemName(itemId), "", "", 1, "");
         return $"[b]{i.Name}[/b]\n[color=#aaa]{i.Type}[/color]\n\n{i.Desc}";
     }
@@ -491,8 +644,16 @@ public partial class SlotEquipMenu : MenuPanel
                 byte c = kv.Key.container, sidx = kv.Key.slot;
                 var info = GameData.Items.TryGetValue(itemId, out var ii) ? ii : new GameData.ItemInfo(GameData.ItemName(itemId), "", "", 1, "");
                 string lvl = string.IsNullOrEmpty(info.Level) || info.Level == "0" ? "" : "  ·  Lv" + info.Level;
-                list.Add(new MenuEntry(info.Name, () => { _ctx.EquipGear(_slot, c, sidx); Manager.Back(); },
-                    $"[b]{info.Name}[/b]\n[color=#aaa]{info.Type}{lvl}[/color]\n\n{info.Desc}"));
+                // An item with a bazaar price on it is locked, and the server silently refuses to equip it
+                // (charutils::EquipItem skips a LOCKED item). Say so instead of offering a row that does
+                // nothing: an Onion Sword left priced at 1,000g looked like a client bug for an afternoon.
+                bool onSale = ws is not null && ws.InventoryBazaarPrice.TryGetValue((c, sidx), out var bp) && bp > 0;
+                var entry = new MenuEntry(onSale ? $"{info.Name}  (on sale)" : info.Name,
+                    onSale ? null : () => { _ctx.EquipGear(_slot, c, sidx); Manager.Back(); },
+                    $"[b]{info.Name}[/b]\n[color=#aaa]{info.Type}{lvl}[/color]\n\n{info.Desc}"
+                    + (onSale ? "\n\n[color=#ff8080]Priced in your bazaar, so it cannot be equipped.[/color]" : ""));
+                if (onSale) entry.Off();
+                list.Add(entry);
             }
         if (list.Count == 1) list.Add(new MenuEntry("(no items in inventory fit this slot)").Off());
         SetEntries(list);
@@ -567,11 +728,12 @@ public partial class SellMenu : MenuPanel
     }
 }
 
-/// Party management: invite the targeted player, leave, and the current roster.
+/// Party management: invite the targeted player, leave, disband, kick, and the current roster.
 public partial class PartyMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
     public PartyMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Party"; }
+    protected override bool LiveRefresh => true;   // config flags and the roster land after a pick
     protected override void Populate()
     {
         var ws = _ctx.State();
@@ -586,9 +748,31 @@ public partial class PartyMenu : MenuPanel
         list.Add(inParty
             ? new MenuEntry("Leave Party", () => { _ctx.LeaveParty(); Manager.CloseAll(); })
             : new MenuEntry("Leave Party  (not in a party)").Off());
+        bool leader = false;
+        if (ws is not null)
+            try { leader = System.Linq.Enumerable.Any(ws.Alliance.ToArray(), a => a.Id == ws.MyId && a.PartyLeader); } catch { }
+        if (inParty && leader)
+            list.Add(new MenuEntry("Disband Party", () => { _ctx.DisbandParty(); Manager.CloseAll(); }));
+        list.Add(new MenuEntry("Refresh member list", () => _ctx.RequestPartyList()));
+        // Retail's Find Member: a search for players flagged as seeking a party (the search server's 0x8000,
+        // set from their Seek Party flag), run straight away.
+        list.Add(new MenuEntry("Find Member", () =>
+        {
+            var q = new Vellichor.Net.SearchClient.Query { Flags = 0x8000 };
+            _ctx.RunSearch(q);
+            Manager.Open(new SearchMenu(_ctx, q));
+        }, "[b]Find Member[/b]\n\nPlayers who have Seek Party on."));
+        if (ws is not null && ws.ConfigKnown)
+        {
+            bool seek = (ws.ConfigFlags & XiHeadless.Game.PlayerConfig.SeekParty) != 0;
+            bool auto = (ws.ConfigFlags & XiHeadless.Game.PlayerConfig.AutoGroup) != 0;
+            list.Add(new MenuEntry($"Seek Party: {(seek ? "on" : "off")}", () => _ctx.ToggleConfig(XiHeadless.Game.PlayerConfig.SeekParty)));
+            list.Add(new MenuEntry($"Autogroup: {(auto ? "on" : "off")}", () => _ctx.ToggleConfig(XiHeadless.Game.PlayerConfig.AutoGroup)));
+            list.Add(new MenuEntry($"Languages: {PartyLanguagesMenu.Label(ws.PartyLanguages)}", () => Manager.Open(new PartyLanguagesMenu(_ctx))));
+        }
         if (ws is not null && inParty)
         {
-            list.Add(new MenuEntry("— Members —").Off());
+            list.Add(new MenuEntry("Members").Off());
             list.Add(new MenuEntry($"  {(string.IsNullOrEmpty(ws.MyName) ? "You" : ws.MyName)}  (you)").Off());
             var members = System.Array.Empty<XiHeadless.Game.PartyMember>();
             try { members = System.Linq.Enumerable.ToArray(ws.PartyMembers.Values); } catch { }
@@ -596,7 +780,12 @@ public partial class PartyMenu : MenuPanel
             {
                 if (m.Id == ws.MyId) continue;
                 string nm = ws.Entities.TryGetValue(m.Id, out var e) && !string.IsNullOrEmpty(e.Name) ? e.Name : $"Member {(m.Id & 0xFFF):X}";
-                list.Add(new MenuEntry($"  {nm}   {m.Hpp}%{(m.Zone != 0 ? "  (away)" : "")}").Off());
+                string row = $"  {nm}   {m.Hpp}%{(m.Zone != 0 ? "  (away)" : "")}";
+                // A leader can kick a player; the server finds the victim by name and skips trusts.
+                bool player = ws.Entities.TryGetValue(m.Id, out var pe) ? pe.Allegiance == 1 : true;
+                list.Add(leader && player && e is not null && !string.IsNullOrEmpty(e.Name)
+                    ? new MenuEntry(row + "   (kick)", () => { _ctx.KickMember(e.Name); Manager.CloseAll(); })
+                    : new MenuEntry(row).Off());
             }
         }
         SetEntries(list);
@@ -604,27 +793,49 @@ public partial class PartyMenu : MenuPanel
     }
 }
 
+/// The languages on your party search entry; each row flips one.
+public partial class PartyLanguagesMenu : MenuPanel
+{
+    private static readonly string[] Names = { "Japanese", "English", "German", "French", "Other" };
+    public static string Label(byte mask)
+    {
+        var on = new List<string>();
+        for (int i = 0; i < Names.Length; i++) if ((mask & (1 << i)) != 0) on.Add(Names[i]);
+        return on.Count == 0 ? "none" : string.Join(", ", on);
+    }
+    private readonly MenuContext _ctx;
+    public PartyLanguagesMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Languages"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        byte mask = ws?.PartyLanguages ?? 0;
+        var list = new List<MenuEntry>();
+        for (int i = 0; i < Names.Length; i++)
+        {
+            byte bit = (byte)(1 << i);
+            list.Add(new MenuEntry($"{Names[i]}: {((mask & bit) != 0 ? "on" : "off")}", () => _ctx.SetPartyLanguages((byte)(mask ^ bit))));
+        }
+        SetEntries(list);
+    }
+}
+
 /// Common emotes + sit. Confirm plays the emote (0x05D); targeted emotes use the current target.
 public partial class EmotesMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
-    public EmotesMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Emotes"; }
+    public EmotesMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Emotes"; ctx.RequestEmoteList(); }
+    protected override bool LiveRefresh => true;   // 0x11A lands after the window opens
     protected override bool UseDetail => true;
-    // (label, Emote id) — the common social set from LSB's Emote enum.
-    private static readonly (string Name, byte Id)[] Common =
-    {
-        ("Wave", 8), ("Bow", 1), ("Salute", 2), ("Cheer", 12), ("Clap", 13), ("Laugh", 4),
-        ("Cry", 5), ("Joy", 11), ("Smile", 15), ("Yes", 7), ("No", 6), ("Dance", 31),
-        ("Point", 0), ("Kneel", 3), ("Poke", 16), ("Comfort", 20), ("Panic", 29), ("Doze", 28),
-    };
+    // (label, Emote id): the common social set from LSB's Emote enum.
     protected override void Populate()
     {
         var ws = _ctx.State();
         var list = new List<MenuEntry> { new("Sit / Stand", () => { _ctx.Sit(); Manager.CloseAll(); }) };
-        foreach (var (name, id) in Common)
+        foreach (var (name, id) in GameData.Emotes)
         {
             byte e = id;
-            list.Add(new MenuEntry(name, () => { _ctx.DoEmote(e); Manager.CloseAll(); }));
+            list.Add(new MenuEntry(char.ToUpperInvariant(name[0]) + name[1..], () => { _ctx.DoEmote(e); Manager.CloseAll(); }));
         }
         // Job emotes were missing entirely, because the ordinary emote path never wrote the Param field
         // they need. 0x11A says which are unlocked, so the locked ones are greyed rather than hidden: a
@@ -644,6 +855,37 @@ public partial class EmotesMenu : MenuPanel
     }
 }
 
+/// The blacklist: the names the server holds (0x041, asked for on open), adding one by typed name and
+/// taking one off by picking it.
+public partial class BlacklistMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public BlacklistMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Blacklist"; ctx.RequestBlacklist(); }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>
+        {
+            new("Add a name...", () =>
+            {
+                Manager.CloseAll();
+                _ctx.CaptureNextLine("Type the name to blacklist.", text => _ctx.EditBlacklist(text, true));
+            }),
+        };
+        string[] names = System.Array.Empty<string>();
+        if (ws is not null) lock (ws.Blacklist) names = ws.Blacklist.ToArray();
+        foreach (var n in names)
+        {
+            string who = n;
+            list.Add(new MenuEntry($"{n}   (remove)", () => _ctx.EditBlacklist(who, false)));
+        }
+        if (names.Length == 0) list.Add(new MenuEntry(ws?.BlacklistKnown == true ? "(nobody)" : "(asking the server...)").Off());
+        SetEntries(list);
+        SetTitle($"Blacklist  ({names.Length})");
+    }
+}
+
 /// Key-binding config. Each row shows an action and its current key; confirm arms a rebind capture.
 public partial class ConfigMenu : MenuPanel
 {
@@ -658,6 +900,8 @@ public partial class ConfigMenu : MenuPanel
             string key = Vellichor.Controls.KeyBindings.Label(action);
             list.Add(new MenuEntry($"{label,-18} {key}", () => _ctx.BeginRebind(a)));
         }
+        list.Add(new MenuEntry("Graphics...", () => Manager.Open(new GraphicsMenu()),
+            "[b]Graphics[/b]\n\nThe modern effects, one slider each, and the switch back to the original look."));
         list.Add(new MenuEntry("All settings...", () => Manager.Open(new SettingsMenu(_ctx)),
             "[b]All client settings[/b]\n\nThe full surface by category. Present for addon compatibility even where the client does not act on a value yet."));
         var wsz = Godot.DisplayServer.WindowGetSize();
@@ -674,23 +918,236 @@ public partial class ConfigMenu : MenuPanel
     }
 }
 
-/// Character status: name, job/level, vitals, gil, location.
-/// Key items. The server sends them as eight 512-bit tables (0x055), so a key item id is table * 512 plus
-/// the bit, and the names come from the generated table. Only what you actually hold is listed; the
-/// "examined" flag rides along as a note, since a few quests check it separately from holding the item.
+/// The modern graphics page: the master switch (off is the original look), one slider per effect
+/// (Left / Right step it, Enter steps up and wraps), and a reset to the tuned defaults. Every row writes a
+/// ClientSettings key, which MainGraphics re-applies live.
+public partial class GraphicsMenu : MenuPanel
+{
+    private static readonly (string Key, string Label, int Max, int Step, string Help)[] Sliders =
+    {
+        ("graphics.ao", "Ambient occlusion", 200, 10, "Contact shade where surfaces meet."),
+        ("graphics.bloom", "Bloom", 200, 10, "Glow around anything brighter than the threshold."),
+        ("graphics.bloom_threshold", "Bloom threshold", 100, 5, "How bright a pixel must be to glow."),
+        ("graphics.saturation", "Saturation", 200, 5, "100 is the game's own colour."),
+        ("graphics.contrast", "Contrast", 100, 5, "0 is the game's own contrast."),
+        ("graphics.fog_density", "Height fog", 400, 10, "Volumetric fog density, ten-thousandths."),
+        ("graphics.sharpen", "Sharpening", 100, 10, "Unsharp mask over the scene."),
+        ("graphics.god_rays", "God rays", 200, 10, "Light shafts from the sun through gaps against the sky."),
+        ("graphics.gi", "Bounce light", 200, 10, "Screen-space indirect light. Off by default."),
+        ("graphics.point_lights", "Point lights", 200, 10, "The zone's own lamps and torches (modern mode). 0 is sun only; applies on the next zone load."),
+        ("graphics.sun_shadows", "Sun shadows", 100, 5, "Shadow strength outdoors."),
+        ("graphics.indoor_shadows", "Indoor shadows", 100, 10, "Indoor shadows, as a share of the outdoor strength. Off by default."),
+        ("graphics.draw_distance", "Draw distance", 100, 5, "Percent of the full view distance."),
+        ("graphics.character_distance", "Character distance", 100, 5, "Yalms within which characters draw their model. 0 is no limit."),
+        ("graphics.gamma", "Brightness", 200, 5, "Retail's brightness slider. 100 is as is."),
+    };
+    private static readonly string[] Qualities = { "low", "medium", "high" };
+    private static readonly string[] Casters = { "all", "characters", "zone" };
+    private static readonly string[] Blobs = { "auto", "always", "never" };
+    private static readonly string[] Views = { "none", "clay", "fog", "ao", "gi", "shadow", "bloom", "unshaded", "wireframe", "normals" };
+
+    public GraphicsMenu() { TitleText = "Graphics"; }
+    protected override bool UseDetail => true;
+    protected override int ListWidth => 460;
+
+    private static string Bar(int v, int max)
+    {
+        int filled = (int)System.Math.Round(10.0 * System.Math.Clamp(v, 0, max) / max);
+        return "[" + new string('#', filled) + new string('-', 10 - filled) + "]";
+    }
+
+    private static void Step(string key, int delta, int max, int step)
+    {
+        int v = Vellichor.Controls.ClientSettings.GetInt(key, 0) + delta * step;
+        if (delta > 0 && v > max) v = 0;   // Enter wraps; Right stops at the top
+        Vellichor.Controls.ClientSettings.SetInt(key, System.Math.Clamp(v, 0, max));
+    }
+
+    private static string Cycle(string[] all, string cur, int delta) =>
+        all[((System.Array.IndexOf(all, cur) + delta) % all.Length + all.Length) % all.Length];
+
+    protected override void Populate()
+    {
+        bool modern = Vellichor.Controls.ClientSettings.GetInt("graphics.modern", 0) == 1;
+        var list = new List<MenuEntry>
+        {
+            new($"Modern effects     {(modern ? "on" : "off (original look)")}", () =>
+            {
+                Vellichor.Controls.ClientSettings.SetInt("graphics.modern", modern ? 0 : 1);
+                Populate();
+            }, "[b]Modern effects[/b]\n\nOff draws the game as the original client does. The sliders below only act while this is on, except draw distance and brightness."),
+        };
+        foreach (var (key, label, max, step, help) in Sliders)
+        {
+            string k = key; int mx = max, st = step;
+            int v = Vellichor.Controls.ClientSettings.GetInt(k, 0);
+            string def = Vellichor.Controls.ClientSettings.Default(k) ?? "";
+            list.Add(new MenuEntry($"{label,-18} {Bar(v, mx)} {v}", () => { Step(k, 1, mx, st); Populate(); },
+                $"[b]{label}[/b]\n\n{help}\n\n[color=#aaa]Left / Right to change. Default {def}.[/color]")
+            { Adjust = d => { Step(k, d, mx, st); Populate(); } });
+        }
+        string q = Vellichor.Controls.ClientSettings.Get("graphics.ao_quality") ?? "medium";
+        list.Add(new MenuEntry($"{"AO quality",-18} {q}", () => { Vellichor.Controls.ClientSettings.Set("graphics.ao_quality", Cycle(Qualities, q, 1)); Populate(); })
+        { Adjust = d => { Vellichor.Controls.ClientSettings.Set("graphics.ao_quality", Cycle(Qualities, q, d)); Populate(); } });
+        foreach (var (key, label, all) in new[] { ("graphics.shadow_casters", "Shadow casters", Casters), ("graphics.blob_shadows", "Blob shadows", Blobs) })
+        {
+            string k = key; string[] opts = all;
+            string cur = Vellichor.Controls.ClientSettings.Get(k) ?? opts[0];
+            list.Add(new MenuEntry($"{label,-18} {cur}", () => { Vellichor.Controls.ClientSettings.Set(k, Cycle(opts, cur, 1)); Populate(); })
+            { Adjust = d => { Vellichor.Controls.ClientSettings.Set(k, Cycle(opts, cur, d)); Populate(); } });
+        }
+        string view = Vellichor.Controls.ClientSettings.Get("graphics.debug_view") ?? "none";
+        list.Add(new MenuEntry($"{"Debug view",-18} {view}", () => { Vellichor.Controls.ClientSettings.Set("graphics.debug_view", Cycle(Views, view, 1)); Populate(); },
+            "[b]Debug view[/b]\n\nOne effect alone: clay is the untextured lit scene, fog is clay with the fog, ao and gi are their buffers, bloom is the glow alone.")
+        { Adjust = d => { Vellichor.Controls.ClientSettings.Set("graphics.debug_view", Cycle(Views, view, d)); Populate(); } });
+        list.Add(new MenuEntry("Reset to defaults", () =>
+        {
+            foreach (var (key, _, _, _, _) in Sliders) Vellichor.Controls.ClientSettings.Reset(key);
+            Vellichor.Controls.ClientSettings.Reset("graphics.ao_quality");
+            Vellichor.Controls.ClientSettings.Reset("graphics.shadow_casters");
+            Vellichor.Controls.ClientSettings.Reset("graphics.blob_shadows");
+            Vellichor.Controls.ClientSettings.Reset("graphics.debug_view");
+            Populate();
+        }, "[b]Reset to defaults[/b]\n\nEvery slider back to xi-on-mac's tuned values. The modern switch stays as it is."));
+        SetEntries(list);
+        SetTitle($"Graphics  (modern {(modern ? "on" : "off")})");
+    }
+}
+
+/// Missions: each storyline with the one it is on, and how many are behind it. The server sends the
+/// current mission per storyline in one packet and the completed ones as bitmaps on their own ports
+/// (0x056); neither reached the player before. Names come from data/mission-names.json.
+public partial class MissionsMenu : MenuPanel
+{
+    // The server's MissionLog areas, with the completed-bitmap port that covers each (0 = none sent). Assault's
+    // completed bitmap rides the Aht Urhgan completed-quests port, 0xC0, which the parser files under it.
+    private static readonly (int Area, string Name, ushort DonePort)[] Lines =
+    {
+        (0, "San d'Oria", 0xD0), (1, "Bastok", 0xD0), (2, "Windurst", 0xD0),
+        (3, "Rise of the Zilart", 0), (4, "Treasures of Aht Urhgan", 0xD8), (5, "Wings of the Goddess", 0xD8),
+        (6, "Chains of Promathia", 0), (7, "Assault", 0xC0), (8, "Campaign", 0x30),
+        (9, "A Crystalline Prophecy", 0), (10, "A Moogle Kupo d'Etat", 0), (11, "A Shantotto Ascension", 0),
+        (12, "Seekers of Adoulin", 0), (13, "Rhapsodies of Vana'diel", 0),
+    };
+
+    private readonly MenuContext _ctx;
+    public MissionsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Missions"; }
+    protected override bool LiveRefresh => true;
+    protected override int ListWidth => 460;
+
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || !ws.MissionLogKnown) { list.Add(new MenuEntry("(not received yet)").Off()); SetEntries(list); return; }
+        foreach (var (area, name, donePort) in Lines)
+        {
+            GameData.MissionNames.TryGetValue(area, out var names);
+            // The packet carries your own nation's mission and the expansions, nothing for the other two
+            // nations, so those lines say so rather than showing a bare dash.
+            string cur = "(not sent for this one)";
+            if (ws.CurrentMission.TryGetValue(area, out var id) && id != 65535 && id != 0)
+                cur = names is not null && names.TryGetValue(id, out var n) ? n : $"mission {id}";
+            else if (ws.CurrentMission.ContainsKey(area)) cur = "none in progress";
+            // The nations share one bitmap and ToAU and WoTG share another, so a count is per port, not
+            // per storyline; it is shown against the storylines that port covers.
+            string done = "";
+            if (donePort != 0 && ws.MissionComplete.TryGetValue(donePort, out var map))
+            {
+                int c = 0;
+                for (int i = 0; i < 256; i++) if ((map[i >> 3] & (1 << (i & 7))) != 0) c++;
+                done = $"   {c} done";
+            }
+            list.Add(new MenuEntry($"{name,-26}{cur}{done}").Off());
+        }
+        SetEntries(list);
+        SetTitle($"Missions  ({list.Count})");
+    }
+}
+
+/// Quests, the way the log groups them: the eleven areas, each listing what is accepted and what is
+/// finished. The server sends the state as two bitmaps per area on zone-in (0x056), which nothing read
+/// before; names come from data/quest-names.json.
+public partial class QuestsMenu : MenuPanel
+{
+    // Log area -> (the 0x056 port carrying its accepted bitmap, the port carrying its completed one).
+    internal static readonly (string Name, ushort Active, ushort Done)[] Areas =
+    {
+        ("San d'Oria", 0x50, 0x90), ("Bastok", 0x58, 0x98), ("Windurst", 0x60, 0xA0), ("Jeuno", 0x68, 0xA8),
+        ("Other Areas", 0x70, 0xB0), ("Outlands", 0x78, 0xB8), ("Aht Urhgan", 0x80, 0xC0),
+        ("Crystal War", 0x88, 0xC8), ("Abyssea", 0xE0, 0xE8), ("Adoulin", 0xF0, 0xF8), ("Coalition", 0x100, 0x108),
+    };
+
+    private static bool Bit(byte[]? map, int n) => map is not null && n >> 3 < map.Length && (map[n >> 3] & (1 << (n & 7))) != 0;
+
+    private readonly MenuContext _ctx;
+    private readonly int _area;   // -1 = the area list
+    public QuestsMenu(MenuContext ctx, int area = -1) { _ctx = ctx; _area = area; TitleText = area < 0 ? "Quests" : Areas[area].Name; }
+    protected override bool LiveRefresh => true;
+    protected override int ListWidth => 420;
+
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null) { list.Add(new MenuEntry("(no character)").Off()); SetEntries(list); return; }
+        if (_area < 0)
+        {
+            for (int i = 0; i < Areas.Length; i++)
+            {
+                ws.QuestLog.TryGetValue(Areas[i].Active, out var act);
+                ws.QuestLog.TryGetValue(Areas[i].Done, out var done);
+                int a = 0, d = 0;
+                for (int q = 0; q < 256; q++) { if (Bit(act, q)) a++; if (Bit(done, q)) d++; }
+                int ai = i;
+                var e = new MenuEntry($"{Areas[i].Name,-14} {a} active, {d} done", () => Manager.Open(new QuestsMenu(_ctx, ai)));
+                if (a + d == 0) e.Off();
+                list.Add(e);
+            }
+            SetEntries(list);
+            SetTitle("Quests");
+            return;
+        }
+        ws.QuestLog.TryGetValue(Areas[_area].Active, out var active);
+        ws.QuestLog.TryGetValue(Areas[_area].Done, out var complete);
+        GameData.QuestNames.TryGetValue(_area, out var names);
+        int shown = 0;
+        for (int q = 0; q < 256; q++)
+        {
+            bool a = Bit(active, q), d = Bit(complete, q);
+            if (!a && !d) continue;
+            string nm = names is not null && names.TryGetValue(q, out var n) ? n : $"quest {q}";
+            list.Add(new MenuEntry($"{nm,-30} {(d ? "done" : "active")}").Off());
+            shown++;
+        }
+        if (shown == 0) list.Add(new MenuEntry("(nothing here yet)").Off());
+        SetEntries(list);
+        SetTitle($"{Areas[_area].Name}  ({shown})");
+    }
+}
+
+/// Key items, retail's way: the categories first (Temporary, Permanent, Mounts...), each with how many are
+/// held and how many are new, then the items in one. A new item is one not yet examined; picking it marks it
+/// examined on the server (0x064). Categories come from data/keyitem-categories.json.
 public partial class KeyItemsMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
-    public KeyItemsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Key Items"; }
+    private readonly string? _category;   // null = the category list
+    public KeyItemsMenu(MenuContext ctx, string? category = null)
+    { _ctx = ctx; _category = category; TitleText = category ?? "Key Items"; }
     protected override bool UseDetail => true;
+    protected override bool LiveRefresh => true;
+
+    private static string CategoryOf(int id) =>
+        GameData.KeyItemCategory.TryGetValue((ushort)id, out var c) ? c : "Other";
+
     protected override void Populate()
     {
         var ws = _ctx.State();
         var list = new List<MenuEntry>();
         int held = 0;
+        var rows = new List<(string Name, int Id, bool Seen)>();
         if (ws is not null)
-        {
-            var rows = new List<(string Name, int Id, bool Seen)>();
             for (int t = 0; t < 8; t++)
             {
                 if (ws.KeyItemHeld[t] is null) continue;
@@ -698,20 +1155,41 @@ public partial class KeyItemsMenu : MenuPanel
                 {
                     int id = t * 512 + bit;
                     if (!ws.HasKeyItem(id)) continue;
+                    if (_category is not null && CategoryOf(id) != _category) continue;
                     held++;
-                    rows.Add((GameData.KeyItems.TryGetValue((ushort)id, out var n) ? n : $"key item #{id}",
-                              id, ws.SeenKeyItem(id)));
+                    rows.Add((GameData.KeyItems.TryGetValue((ushort)id, out var n) ? n : $"key item #{id}", id, ws.SeenKeyItem(id)));
                 }
             }
+        if (_category is null)
+        {
+            var groups = new SortedDictionary<string, (int Held, int New)>();
+            foreach (var (_, id, seen) in rows)
+            {
+                string c = CategoryOf(id);
+                groups.TryGetValue(c, out var g);
+                groups[c] = (g.Held + 1, g.New + (seen ? 0 : 1));
+            }
+            foreach (var (cat, g) in groups)
+            {
+                string c = cat;
+                list.Add(new MenuEntry(g.New > 0 ? $"{cat}  ({g.Held}, {g.New} new)" : $"{cat}  ({g.Held})",
+                    () => Manager.Open(new KeyItemsMenu(_ctx, c))));
+            }
+        }
+        else
+        {
             rows.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
             foreach (var (name, id, seen) in rows)
-                list.Add(new MenuEntry(name, null,
-                    $"[b]{name}[/b]\n[color=#aaa]id {id}  ·  {(seen ? "examined" : "not yet examined")}[/color]").Off());
+            {
+                int kid = id;
+                list.Add(new MenuEntry(seen ? name : $"{name}  (new)", () => _ctx.MarkKeyItemSeen(kid),
+                    $"[b]{name}[/b]\n[color=#aaa]id {id}  ·  {(seen ? "examined" : "new")}[/color]"));
+            }
         }
         if (held == 0)
             list.Add(new MenuEntry(ws is null ? "(no character)" : "(none, or the server has not sent them yet)").Off());
         SetEntries(list);
-        SetTitle($"Key Items  ({held})");
+        SetTitle($"{_category ?? "Key Items"}  ({held})");
     }
 }
 
@@ -725,6 +1203,7 @@ public partial class GuildShopMenu : MenuPanel
     public GuildShopMenu(MenuContext ctx, bool guildSells = true)
     { _ctx = ctx; _selling = guildSells; TitleText = guildSells ? "Guild: buy" : "Guild: sell"; }
     protected override bool UseDetail => true;
+    protected override bool LiveRefresh => true;   // the list (0x083 / 0x085) lands after the menu opens, and changes after each trade
     protected override void Populate()
     {
         var ws = _ctx.State();
@@ -742,7 +1221,7 @@ public partial class GuildShopMenu : MenuPanel
                 string nm = GameData.Items.TryGetValue(item, out var ii) ? ii.Name : $"item#{item}";
                 ushort id = item; byte n = count;
                 var e = new MenuEntry($"{nm}   {price:N0}g   stock {count}/{max}",
-                    () => { _ctx.GuildTrade(id, 0, 1, _selling); Manager.Back(); },
+                    () => _ctx.GuildTrade(id, 0, 1, _selling),   // stays open: the reply updates the stock in place
                     $"[b]{nm}[/b]\n[color=#aaa]{price:N0} gil  ·  guild holds {count} of {max}[/color]");
                 if (_selling && n == 0) e.Off();     // out of stock is out of stock
                 list.Add(e);
@@ -811,10 +1290,16 @@ public partial class RoeMenu : MenuPanel
     private readonly MenuContext _ctx;
     public RoeMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Records of Eminence"; }
     protected override bool UseDetail => true;
+    protected override bool LiveRefresh => true;   // 0x111 resends the list after a take or a drop
     protected override void Populate()
     {
         var ws = _ctx.State();
         var list = new List<MenuEntry>();
+        var take = new MenuEntry("Take a record...", () =>
+        {
+            Manager.CloseAll();
+            _ctx.CaptureNextLine("Type part of the record's name.", text => Manager.Open(new RoeFindMenu(_ctx, text.Trim())));
+        });
         if (ws is not null)
         {
             var rows = new List<(string Name, int Id, int Count)>();
@@ -823,13 +1308,61 @@ public partial class RoeMenu : MenuPanel
                           kv.Key, kv.Value));
             rows.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
             foreach (var (name, id, count) in rows)
-                list.Add(new MenuEntry(count > 0 ? $"{name}   {count}" : name, null,
-                    $"[b]{name}[/b]\n[color=#aaa]record {id}  ·  progress {count}[/color]").Off());
+            {
+                ushort rid = (ushort)id;
+                list.Add(new MenuEntry(count > 0 ? $"{name}   {count}" : name,
+                    () => Manager.Open(new RoeRecordMenu(_ctx, rid, name)),
+                    $"[b]{name}[/b]\n[color=#aaa]record {id}  ·  progress {count}[/color]"));
+            }
         }
-        if (list.Count == 0) list.Add(new MenuEntry("(nothing taken, or not sent yet)").Off());
+        int taken = list.Count;
+        if (taken == 0) list.Add(new MenuEntry("(nothing taken, or not sent yet)").Off());
+        list.Insert(0, take);
         SetEntries(list);
-        SetTitle($"Records of Eminence  ({list.Count})");
+        SetTitle($"Records of Eminence  ({taken})");
     }
+}
+
+/// Records whose name contains the typed text; picking one takes it.
+public partial class RoeFindMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly string _text;
+    public RoeFindMenu(MenuContext ctx, string text) { _ctx = ctx; _text = text; TitleText = "Take a record"; }
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        foreach (var (id, name) in GameData.RoeRecords)
+        {
+            if (_text.Length == 0 || !name.Contains(_text, System.StringComparison.OrdinalIgnoreCase)) continue;
+            if (ws is not null && ws.RoeActive.ContainsKey(id)) continue;
+            ushort rid = id;
+            list.Add(new MenuEntry(ws is not null && ws.RoeComplete(id) ? $"{name}  (completed)" : name,
+                () => { _ctx.RoeTake(rid); Manager.Back(); }));
+            if (list.Count >= 60) break;
+        }
+        list.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
+        if (list.Count == 0) list.Add(new MenuEntry($"(no record matches \"{_text}\")").Off());
+        SetEntries(list);
+        SetTitle($"Take a record  ({list.Count(e => e.Enabled)})");
+    }
+}
+
+/// One taken record: claim its reward or drop it. A record reaches its goal but stays in the list when the server
+/// could not hand over its item (a full bag); claiming pays it out. The goal is not in anything the server sends,
+/// so the claim is always offered, and the server ignores it until the record is done.
+public partial class RoeRecordMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly ushort _id;
+    public RoeRecordMenu(MenuContext ctx, ushort id, string name) { _ctx = ctx; _id = id; TitleText = name; }
+    protected override void Populate() =>
+        SetEntries(new List<MenuEntry>
+        {
+            new("Claim the reward", () => { _ctx.RoeClaim(_id); Manager.Back(); }),
+            new("Drop this record", () => { _ctx.RoeDrop(_id); Manager.Back(); }),
+        });
 }
 
 /// Currencies. The server sends nearly two hundred of them across 0x113 and 0x118, so the field table is
@@ -838,7 +1371,8 @@ public partial class RoeMenu : MenuPanel
 public partial class CurrenciesMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
-    public CurrenciesMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Currencies"; }
+    public CurrenciesMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Currencies"; ctx.RequestCurrencies(); }
+    protected override bool LiveRefresh => true;   // the replies land after the window opens
     protected override void Populate()
     {
         var ws = _ctx.State();
@@ -875,7 +1409,7 @@ public partial class StatusMenu : MenuPanel
         {
             string job = $"{GameData.Job(ws.MainJob)}{ws.MainJobLevel}" +
                          (ws.SubJob > 0 ? $" / {GameData.Job(ws.SubJob)}{ws.SubJobLevel}" : "");
-            string zone = ZoneCatalog.NameFor(ws.ZoneId) ?? (ws.ZoneId > 0 ? $"Zone {ws.ZoneId}" : "—");
+            string zone = ZoneCatalog.NameFor(ws.ZoneId) ?? (ws.ZoneId > 0 ? $"Zone {ws.ZoneId}" : "unknown");
             list.Add(new MenuEntry($"Name:  {ws.MyName}").Off());
             list.Add(new MenuEntry($"Job:   {job}").Off());
             list.Add(new MenuEntry($"HP:    {ws.Hp} / {ws.MaxHp}").Off());
@@ -885,8 +1419,159 @@ public partial class StatusMenu : MenuPanel
             list.Add(new MenuEntry($"Zone:  {zone}").Off());
             list.Add(new MenuEntry($"Pos:   ({ws.X:0}, {ws.Y:0}, {ws.Z:0})").Off());
         }
+        list.Add(new MenuEntry("Profile", () => Manager.Open(new ProfileMenu(_ctx))));
+        list.Add(new MenuEntry("Job Levels", () => Manager.Open(new JobLevelsMenu(_ctx))));
+        list.Add(new MenuEntry("Master Levels", () => Manager.Open(new MasterLevelsMenu(_ctx))));
+        list.Add(new MenuEntry("Unity", () => Manager.Open(new UnityMenu(_ctx))));
+        list.Add(new MenuEntry("Alter Ego Points", () => Manager.Open(new AlterEgoPointsMenu(_ctx))));
+        list.Add(new MenuEntry("Combat Skills", () => Manager.Open(new SkillsMenu(_ctx, "Combat Skills", XiHeadless.Game.Skills.Combat))));
+        list.Add(new MenuEntry("Magic Skills", () => Manager.Open(new SkillsMenu(_ctx, "Magic Skills", XiHeadless.Game.Skills.Magic))));
+        list.Add(new MenuEntry("Craft Skills", () => Manager.Open(new SkillsMenu(_ctx, "Craft Skills", XiHeadless.Game.Skills.Craft))));
         SetEntries(list);
         SetTitle("Status");
+    }
+}
+
+/// Status > Alter Ego Points, from 0x08E: unspent points and each category's upgrade level and next cost.
+/// Upgrading (0x0C1) is not offered: the server's handler only re-sends 0x08E and saves nothing yet.
+public partial class AlterEgoPointsMenu : MenuPanel
+{
+    private static readonly (int index, string name)[] Categories =
+    {
+        (8, "HP"), (9, "MP"), (10, "STR"), (11, "DEX"), (12, "VIT"), (13, "AGI"), (14, "INT"), (15, "MND"),
+        (16, "CHR"), (17, "Combat skills"), (18, "Magic skills"),
+    };
+    private readonly MenuContext _ctx;
+    public AlterEgoPointsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Alter Ego Points"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || !ws.AlterEgoKnown) list.Add(new MenuEntry("(no Alter Ego Points data from the server yet)").Off());
+        else
+        {
+            list.Add(new MenuEntry($"Alter Ego Points: {ws.AlterEgoPoints}").Off());
+            foreach (var (i, name) in Categories)
+                list.Add(new MenuEntry($"{name,-14} level {ws.AlterEgoUpgrades[i],2}   next {ws.AlterEgoCosts[i]}").Off());
+        }
+        SetEntries(list);
+        SetTitle("Alter Ego Points");
+    }
+}
+
+/// Status > Profile: nation, rank, race, home point, title, item level and mastery, from 0x061 CLISTATUS.
+public partial class ProfileMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private static readonly string[] Nations = { "San d'Oria", "Bastok", "Windurst" };
+    private static readonly string[] Races =
+        { "", "Hume (male)", "Hume (female)", "Elvaan (male)", "Elvaan (female)", "Tarutaru (male)",
+          "Tarutaru (female)", "Mithra", "Galka" };
+    public ProfileMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Profile"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || ws.NationId == 255) list.Add(new MenuEntry("(profile not received yet)").Off());
+        else
+        {
+            string nation = ws.NationId < Nations.Length ? Nations[ws.NationId] : $"nation {ws.NationId}";
+            string race = ws.MyLook.Race < Races.Length ? Races[ws.MyLook.Race] : "";
+            string home = ZoneCatalog.NameFor(ws.BindZone) ?? $"zone {ws.BindZone}";
+            list.Add(new MenuEntry($"Nation: {nation}").Off());
+            list.Add(new MenuEntry($"Rank: {ws.Rank}  (rank points {ws.RankPoints})").Off());
+            if (race.Length > 0) list.Add(new MenuEntry($"Race: {race}").Off());
+            list.Add(new MenuEntry($"Home Point: {home}").Off());
+            list.Add(new MenuEntry($"Title: {GameData.TitleName(ws.Title)}").Off());
+            list.Add(new MenuEntry($"Attack: {ws.Attack}  Defense: {ws.Defense}").Off());
+            if (ws.ItemLevel > 0) list.Add(new MenuEntry($"Item Level: {ws.ItemLevel}").Off());
+            if (ws.MasteryJob > 0)
+                list.Add(new MenuEntry($"Master Level: {GameData.Job(ws.MasteryJob)} {ws.MasterLevel}").Off());
+        }
+        SetEntries(list);
+        SetTitle("Profile");
+    }
+}
+
+/// Status > Job Levels: every job and its level, from 0x01B's per-job table.
+public partial class JobLevelsMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public JobLevelsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Job Levels"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        for (byte j = 1; j <= 22; j++)
+        {
+            int lvl = ws is not null && ws.JobLevels.TryGetValue(j, out var l) ? l : 0;
+            list.Add(new MenuEntry($"{GameData.Job(j)}: {(lvl > 0 ? "Lv. " + lvl : "-")}").Off());
+        }
+        SetEntries(list);
+        SetTitle("Job Levels");
+    }
+}
+
+/// Status > Master Levels: every job's master level from 0x01B, and the A.M.A.N. mastery rank. This server
+/// sends the rank but leaves the per-job table at zero (0x01b_job_info.cpp), so the current job's level
+/// comes from 0x061's mastery_info when the table has none.
+public partial class MasterLevelsMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public MasterLevelsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Master Levels"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is not null) list.Add(new MenuEntry($"A.M.A.N. mastery rank: {ws.MasteryRank}").Off());
+        for (byte j = 1; j <= 22; j++)
+        {
+            int ml = ws?.MasterLevels[j] ?? 0;
+            if (ml == 0 && ws is not null && ws.MasteryJob == j) ml = ws.MasterLevel;
+            list.Add(new MenuEntry($"{GameData.Job(j)}: {(ml > 0 ? "ML " + ml : "-")}").Off());
+        }
+        SetEntries(list);
+        SetTitle("Master Levels");
+    }
+}
+
+/// Status > Combat / Magic / Craft Skills: each skill's level from 0x062, marked when capped for the current
+/// job and level (the 0x8000 bit). Craft entries carry a rank as well.
+public partial class SkillsMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly string _title;
+    private readonly int[] _ids;
+    // Craft ranks in order, the low five bits of a craft skill.
+    private static readonly string[] CraftRanks =
+    {
+        "Amateur", "Recruit", "Initiate", "Novice", "Apprentice", "Journeyman", "Craftsman", "Artisan",
+        "Adept", "Veteran", "Expert", "Authority", "Luminary", "Master", "Grandmaster", "Legend",
+    };
+    public SkillsMenu(MenuContext ctx, string title, int[] ids) { _ctx = ctx; _title = title; _ids = ids; TitleText = title; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        foreach (int id in _ids)
+        {
+            ushort raw = ws?.Skills[id] ?? 0;
+            int level = ws?.SkillLevel(id) ?? 0;
+            bool capped = (raw & 0x8000) != 0;
+            string extra = id is >= 48 and <= 57
+                ? $"  {((raw & 0x1F) < CraftRanks.Length ? CraftRanks[raw & 0x1F] : "")}"
+                : capped ? "  (capped)" : "";
+            // Level 0 with the cap bit set is a skill this job cannot use.
+            string shown = level == 0 && capped ? "-" : level + extra;
+            list.Add(new MenuEntry($"{XiHeadless.Game.Skills.Name(id)}: {shown}").Off());
+        }
+        SetEntries(list);
+        SetTitle(_title);
     }
 }
 
@@ -996,7 +1681,8 @@ public partial class SettingsSearchMenu : MenuPanel
             string key = k;
             string val = Vellichor.Controls.ClientSettings.Get(k) ?? "";
             bool mod = Vellichor.Controls.ClientSettings.IsModified(k);
-            list.Add(new MenuEntry($"{k,-34} {val}{(mod ? "  *" : "")}", () =>
+            bool wired = Vellichor.Controls.ClientSettings.IsWired(k);
+            list.Add(new MenuEntry($"{k,-34} {val}{(mod ? "  *" : "")}{(wired ? "" : "   (not wired)")}", () =>
             {
                 SettingsCategoryMenu.Cycle(key);
                 Populate();
@@ -1025,12 +1711,14 @@ public partial class SettingsCategoryMenu : MenuPanel
             string val = Vellichor.Controls.ClientSettings.Get(k) ?? "";
             bool mod = Vellichor.Controls.ClientSettings.IsModified(k);
             string def = Vellichor.Controls.ClientSettings.Default(k) ?? "";
-            list.Add(new MenuEntry($"{k[(_cat.Length + 1)..],-28} {val}{(mod ? "  *" : "")}", () =>
+            bool wired = Vellichor.Controls.ClientSettings.IsWired(k);
+            list.Add(new MenuEntry($"{k[(_cat.Length + 1)..],-28} {val}{(mod ? "  *" : "")}{(wired ? "" : "   (not wired)")}", () =>
             {
                 Cycle(key);
                 Populate();
             }, $"[b]{k}[/b]\ncurrent {val}\ndefault {def}" +
-               (mod ? "\n\n[color=#ffd76b]changed from default[/color]" : "")));
+               (mod ? "\n\n[color=#ffd76b]changed from default[/color]" : "") +
+               (wired ? "" : "\n\n[color=#ff8080]The client does not read this yet. It is stored and handed to addons, and changing it changes nothing on screen.[/color]")));
         }
         // Per-setting reset for exactly the keys that were changed, so the list stays short and honest.
         var changed = new System.Collections.Generic.List<string>();
@@ -1073,11 +1761,14 @@ public partial class SettingsCategoryMenu : MenuPanel
 public partial class WidescanMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
-    public WidescanMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Widescan"; }
+    // Opening Wide Scan scans, as retail does; results arrive one 0x0F4 per entity and fill in live.
+    public WidescanMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Widescan"; ctx.Widescan(); }
+    protected override bool LiveRefresh => true;
     protected override void Populate()
     {
         var ws = _ctx.State();
-        var list = new List<MenuEntry> { new("Rescan", () => { _ctx.Widescan(); Manager.Back(); Manager.Open(new WidescanMenu(_ctx)); }) };
+        var list = new List<MenuEntry> { new("Rescan", () => _ctx.Widescan()) };
+        if (ws?.Tracked is { State: 1 }) list.Add(new MenuEntry("Stop tracking", () => _ctx.TrackEnd()));
         int n = 0;
         if (ws is not null)
         {
@@ -1086,31 +1777,33 @@ public partial class WidescanMenu : MenuPanel
             System.Array.Sort(mobs, (a, b) => Dist(a).CompareTo(Dist(b)));
             foreach (var m in mobs)
             {
-                list.Add(new MenuEntry($"{m.Name,-20} Lv{(m.Level > 0 ? m.Level.ToString() : "?"),-4} {Dist(m):0}y {Dir(m)}").Off());
+                ushort idx = m.Index;
+                list.Add(new MenuEntry($"{m.Name,-20} Lv{(m.Level > 0 ? m.Level.ToString() : "?"),-4} {Dist(m):0}y {Compass(m.Dx, m.Dz)}",
+                    () => { _ctx.TrackStart(idx); Manager.CloseAll(); }));
                 n++;
             }
         }
-        if (n == 0) list.Add(new MenuEntry("(no results — Rescan, and note widescan needs a tracking job)").Off());
+        if (n == 0) list.Add(new MenuEntry("(no results. Rescan, and note widescan needs a tracking job.)").Off());
         SetEntries(list);
         SetTitle($"Widescan  ({n})");
     }
 
     private static double Dist(XiHeadless.Game.WorldState.WideScanMob m) => System.Math.Sqrt(m.Dx * (double)m.Dx + m.Dz * (double)m.Dz);
 
-    // 8-point compass from the offset the server reported (dx east/west, dz north/south).
-    private static string Dir(XiHeadless.Game.WorldState.WideScanMob m)
+    // 8-point compass from an offset in the server's frame (dx east/west, dz north/south). Wide Scan and the
+    // tracking readout both use it.
+    public static string Compass(double dx, double dz)
     {
-        if (m.Dx == 0 && m.Dz == 0) return "here";
-        double a = System.Math.Atan2(m.Dx, -m.Dz) * 180.0 / System.Math.PI;
+        if (dx == 0 && dz == 0) return "here";
+        double a = System.Math.Atan2(dx, -dz) * 180.0 / System.Math.PI;
         if (a < 0) a += 360;
         string[] pts = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
         return pts[(int)System.Math.Round(a / 45.0) % 8];
     }
 }
 
-/// Trade window: request a trade with the current target (a player, or an NPC for a quest turn-in), put
-/// items in, then confirm. Uses the same three packets for both cases (0x032 request, 0x034 offer,
-/// 0x033 accept/confirm/cancel).
+/// Trade window: request a trade with the targeted player, put items in, then confirm (0x032 request, 0x034
+/// offer, 0x033 accept/confirm/cancel). With an NPC targeted it leads to NpcTradeMenu instead.
 public partial class TradeMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
@@ -1121,7 +1814,10 @@ public partial class TradeMenu : MenuPanel
         var list = new List<MenuEntry>();
         string? tgt = null;
         if (ws is not null && ws.CurrentTargetId != 0 && ws.Entities.TryGetValue(ws.CurrentTargetId, out var te)) tgt = te.Name;
-        list.Add(tgt is not null
+        // An NPC takes items through its own packet, not the player trade window.
+        if (ws is not null && ws.Entities.TryGetValue(ws.CurrentTargetId, out var npc) && npc.IsNpc)
+            list.Add(new MenuEntry($"Give items to {npc.Name}...", () => Manager.Open(new NpcTradeMenu(_ctx, npc.Name))));
+        else list.Add(tgt is not null
             ? new MenuEntry($"Request trade with {tgt}", () => { _ctx.TradeRequest(); Manager.Back(); Manager.Open(new TradeMenu(_ctx)); })
             : new MenuEntry("Request trade  (target someone first)").Off());
         list.Add(new MenuEntry("Offer an item...", () => Manager.Open(new TradeOfferMenu(_ctx))));
@@ -1165,24 +1861,20 @@ public partial class TradeOfferMenu : MenuPanel
     }
 }
 
-/// Delivery box (mail). Drives the 0x04D PBX command protocol and lists the box from the long form of
-/// 0x04B, which carries one slot per packet.
+/// Delivery box (mail), the incoming side. Opening runs retail's sequence (enter, list, check, pull in the
+/// new parcels) and the box lists from the long form of 0x04B, one packet per slot. A parcel opens a
+/// choice of taking it or returning it.
 public partial class DeliveryMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
-    public DeliveryMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Delivery Box"; }
+    public DeliveryMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Delivery Box"; ctx.DeliveryOpen(); }
     protected override bool UseDetail => true;
+    protected override bool LiveRefresh => true;   // slots arrive one packet at a time after opening
+    public override void OnBack() { _ctx.DeliveryClose(); base.OnBack(); }
     protected override void Populate()
     {
         var ws = _ctx.State();
-        var list = new List<MenuEntry>
-        {
-            new MenuEntry("Open delivery box", () => { _ctx.Delivery(0x0D); Manager.Back(); Manager.Open(new DeliveryMenu(_ctx)); }),
-            new MenuEntry("Open post (send) mode", () => _ctx.Delivery(0x0E)),
-        };
-        // The box contents come from the long form of 0x04B, one packet per slot. Before that was parsed
-        // this menu could only fire commands blind, with "Get item from slot 0" hard-coded because there
-        // was no way to know what was in any slot.
+        var list = new List<MenuEntry>();
         int items = 0;
         if (ws is not null)
             for (sbyte i = 0; i < 8; i++)
@@ -1193,17 +1885,99 @@ public partial class DeliveryMenu : MenuPanel
                 string nm = GameData.Items.TryGetValue(item, out var ii) ? ii.Name : $"item#{item}";
                 sbyte slot = i;
                 list.Add(new MenuEntry(qty > 1 ? $"{nm} x{qty}  from {from}" : $"{nm}  from {from}",
-                    () => { _ctx.DeliverySlot(0x0A, slot); Manager.Back(); Manager.Open(new DeliveryMenu(_ctx)); },
-                    $"[b]{nm}[/b]\n[color=#aaa]slot {slot}  ·  from {from}  ·  state 0x{stat:X2}[/color]\n\n" +
-                    "Takes this out of the box and into your inventory."));
+                    () => Manager.Open(new DeliveryParcelMenu(_ctx, slot, nm)),
+                    $"[b]{nm}[/b]\n[color=#aaa]slot {slot}  ·  from {from}[/color]"));
             }
-        if (items == 0)
-            list.Add(new MenuEntry("(box empty, or not opened yet)").Off());
-        list.Add(new MenuEntry("Accept", () => _ctx.Delivery(0x08)));
-        list.Add(new MenuEntry("Reject / return", () => _ctx.Delivery(0x09)));
-        list.Add(new MenuEntry("Close box", () => { _ctx.Delivery(0x0F); Manager.CloseAll(); }));
+        if (items == 0) list.Add(new MenuEntry("(no parcels)").Off());
+        list.Add(new MenuEntry("Send...", () => Manager.Open(new DeliverySendMenu(_ctx))));
+        list.Add(new MenuEntry("Close box", () => { _ctx.DeliveryClose(); Manager.CloseAll(); }));
         SetEntries(list);
         SetTitle($"Delivery Box  ({items})");
+    }
+}
+
+/// The outgoing box: what is waiting or already sent, taking back what has not gone yet, and mailing an
+/// inventory stack to someone. Stat in the slot is the server's: 0x01 set, 0x03 sent, 0x05 cancelled.
+public partial class DeliverySendMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public DeliverySendMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Send"; ctx.DeliveryOpenSend(); }
+    protected override bool LiveRefresh => true;
+    public override void OnBack() { _ctx.DeliveryOpen(); base.OnBack(); }   // back to the incoming box
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        int used = 0;
+        if (ws is not null)
+            for (sbyte i = 0; i < 8; i++)
+            {
+                var (item, qty, to, stat) = ws.DboxOut[i];
+                if (item == 0) continue;
+                used++;
+                string nm = item == 0xFFFF ? "gil" : GameData.Items.TryGetValue(item, out var ii) ? ii.Name : $"item#{item}";
+                string row = $"{(qty > 1 ? $"{nm} x{qty}" : nm)}  to {to}  ({(stat == 0x03 ? "sent" : "not sent")})";
+                sbyte slot = i;
+                list.Add(stat == 0x03 ? new MenuEntry(row).Off()
+                                      : new MenuEntry(row + "   (take back)", () => _ctx.DeliveryTakeBack(slot)));
+            }
+        list.Add(used < 8 ? new MenuEntry("Send an item...", () => Manager.Open(new DeliveryPickItemMenu(_ctx)))
+                          : new MenuEntry("Send an item  (outgoing box full)").Off());
+        SetEntries(list);
+        SetTitle($"Send  ({used}/8)");
+    }
+}
+
+/// Pick the inventory stack to mail; the recipient is the next line typed in the chat box.
+public partial class DeliveryPickItemMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public DeliveryPickItemMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Send which item?"; }
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is not null)
+        {
+            var rows = new List<(byte slot, ushort id)>();
+            try { foreach (var kv in ws.Inventory) if (kv.Key.container == 0 && kv.Key.slot != 0 && kv.Value != 0) rows.Add((kv.Key.slot, kv.Value)); } catch { }
+            rows.Sort((a, b) => a.slot.CompareTo(b.slot));
+            foreach (var (slot, id) in rows)
+            {
+                int qty = ws.InventoryQty.TryGetValue((0, slot), out var q) ? q : 1;
+                string nm = GameData.ItemName(id);
+                byte s = slot;
+                list.Add(new MenuEntry(qty > 1 ? $"{nm} x{qty}" : nm, () =>
+                {
+                    sbyte post = -1;
+                    for (sbyte i = 0; i < 8; i++) if (ws.DboxOut[i].Item == 0) { post = i; break; }
+                    if (post < 0) return;
+                    Manager.CloseAll();
+                    _ctx.CaptureNextLine($"Send {nm} to whom? Type the name.", name =>
+                    {
+                        if (name.Trim().Length > 0) _ctx.DeliverySend(post, s, qty, name.Trim());
+                    });
+                }));
+            }
+        }
+        if (list.Count == 0) list.Add(new MenuEntry("(nothing in your inventory)").Off());
+        SetEntries(list);
+    }
+}
+
+/// One parcel in the delivery box: take it, or send it back.
+public partial class DeliveryParcelMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly sbyte _slot;
+    public DeliveryParcelMenu(MenuContext ctx, sbyte slot, string name) { _ctx = ctx; _slot = slot; TitleText = name; }
+    protected override void Populate()
+    {
+        SetEntries(new List<MenuEntry>
+        {
+            new("Take", () => { _ctx.DeliveryTake(_slot); Manager.Back(); }),
+            new("Return to sender", () => { _ctx.DeliveryReturn(_slot); Manager.Back(); }),
+        });
     }
 }
 
@@ -1229,10 +2003,26 @@ public partial class LinkshellMenu : MenuPanel
         // 0x0E0 is the server's answer to "am I wearing a pearl". Before it was parsed the menu could only
         // offer Unequip and hope.
         if (ws is not null)
-            list.Add(new MenuEntry(ws.EquippedLinkshellNum == 0
-                ? "(no linkshell equipped)"
-                : $"Equipped: linkshell {ws.EquippedLinkshellNum}  (bag {ws.EquippedLinkshellBag} slot {ws.EquippedLinkshellSlot})").Off());
-        list.Add(new MenuEntry("Unequip linkshell", () => { _ctx.EquipLinkshell(0, 0, false); Manager.CloseAll(); }));
+        {
+            if (!ws.LinkshellWornIn(1) && !ws.LinkshellWornIn(2)) list.Add(new MenuEntry("(no linkshell equipped)").Off());
+            for (byte ls = 1; ls <= 2; ls++)
+            {
+                if (!ws.LinkshellWornIn(ls)) continue;
+                var (eb, es) = ws.LinkshellWorn[ls - 1];
+                byte en = ls;
+                string nm = ws.LinkshellName[ls - 1].Length > 0 ? ws.LinkshellName[ls - 1] : $"linkshell {ls}";
+                list.Add(new MenuEntry($"Unequip {nm} (linkshell {ls})", () => { _ctx.EquipLinkshell(es, eb, false, en); Manager.CloseAll(); }));
+                list.Add(new MenuEntry($"Make a linkpearl from {nm}", () => { _ctx.MakeLinkpearl(en); Manager.CloseAll(); }));
+                list.Add(new MenuEntry($"Read {nm}'s message", () => _ctx.LinkshellMessage(false, en - 1, "")));
+            }
+            // Only linkshell 1's message can be set (0x0E2 looks at the first slot only).
+            if (ws.LinkshellWornIn(1))
+                list.Add(new MenuEntry("Set the linkshell 1 message", () =>
+                {
+                    Manager.CloseAll();
+                    _ctx.CaptureNextLine("Type the linkshell message.", text => _ctx.LinkshellMessage(true, 0, text));
+                }));
+        }
         int n = 0;
         if (ws is not null)
             try
@@ -1240,20 +2030,31 @@ public partial class LinkshellMenu : MenuPanel
                 foreach (var kv in ws.Inventory)
                 {
                     if (kv.Key.container != 0 || kv.Value == 0 || kv.Key.slot == 0) continue;
+                    byte slot = kv.Key.slot;
                     var info = GameData.Items.TryGetValue(kv.Value, out var ii) ? ii : default;
                     string nm = info.Name ?? "";
-                    // Pearls/sacks/pearlsacks are the equippable linkshell items.
-                    if (nm.IndexOf("linkshell", System.StringComparison.OrdinalIgnoreCase) < 0
-                        && nm.IndexOf("pearl", System.StringComparison.OrdinalIgnoreCase) < 0
-                        && nm.IndexOf("sack", System.StringComparison.OrdinalIgnoreCase) < 0) continue;
-                    byte slot = kv.Key.slot;
-                    list.Add(new MenuEntry($"Equip {nm}", () => { _ctx.EquipLinkshell(slot, 0, true); Manager.CloseAll(); },
+                    // 512 New Linkshell becomes a linkshell once named; 513 linkshell, 514 pearlsack and 515
+                    // linkpearl are worn.
+                    if (kv.Value == 512)
+                    {
+                        list.Add(new MenuEntry("Create a linkshell (New Linkshell)", () =>
+                        {
+                            Manager.CloseAll();
+                            _ctx.CaptureNextLine("Name the linkshell (letters and digits, up to 20).", name => _ctx.CreateLinkshell(slot, name));
+                        }));
+                        n++;
+                        continue;
+                    }
+                    if (kv.Value is < 513 or > 515) continue;
+                    if (ws.LinkshellWorn[0] == (kv.Key.container, slot) || ws.LinkshellWorn[1] == (kv.Key.container, slot)) continue;   // already worn
+                    list.Add(new MenuEntry($"Equip {nm} as linkshell 1", () => { _ctx.EquipLinkshell(slot, 0, true, 1); Manager.CloseAll(); },
                         $"[b]{nm}[/b]\n\n{info.Desc}"));
+                    list.Add(new MenuEntry($"Equip {nm} as linkshell 2", () => { _ctx.EquipLinkshell(slot, 0, true, 2); Manager.CloseAll(); }));
                     n++;
                 }
             }
             catch { }
-        if (n == 0) list.Add(new MenuEntry("(no linkshell pearl in the main bag)").Off());
+        if (n == 0) list.Add(new MenuEntry("(no linkshell, pearlsack or linkpearl in the main bag)").Off());
         SetEntries(list);
         SetTitle($"Linkshell  ({n})");
     }
@@ -1274,8 +2075,12 @@ public partial class BazaarMenu : MenuPanel
         list.Add(tgt is not null
             ? new MenuEntry($"Browse {tgt}'s bazaar", () => { _ctx.BazaarBrowse(); Manager.Back(); Manager.Open(new BazaarMenu(_ctx)); })
             : new MenuEntry("Browse bazaar  (target a player first)").Off());
-        list.Add(new MenuEntry("Open my bazaar", () => { _ctx.BazaarOpen(); Manager.CloseAll(); }));
-        list.Add(new MenuEntry("Close my bazaar", () => { _ctx.BazaarClose(); Manager.CloseAll(); }));
+        list.Add(new MenuEntry("Set prices...", () => { _ctx.BazaarSetPrices(); Manager.Open(new BazaarPricesMenu(_ctx)); }));
+        list.Add(new MenuEntry("Edit comment", () =>
+        {
+            Manager.CloseAll();
+            _ctx.CaptureNextLine("Type your bazaar comment and press Enter.", text => _ctx.SetBazaarMessage(text));
+        }));
         int n = 0;
         if (ws is not null)
         {
@@ -1291,9 +2096,47 @@ public partial class BazaarMenu : MenuPanel
                 n++;
             }
         }
-        if (n == 0) list.Add(new MenuEntry("(no bazaar items — browse a player first)").Off());
+        if (n == 0) list.Add(new MenuEntry("(no bazaar items. Browse a player first.)").Off());
         SetEntries(list);
         SetTitle($"Bazaar  ({n})");
+    }
+}
+
+/// Setting your own bazaar's prices. The bazaar is shut while this is open (0x10B); each item takes its
+/// price from the next line typed in the chat box (0x10A, 0 takes it off), and Done opens it again (0x109).
+/// Prices shown are the server's, from the item attribute updates.
+public partial class BazaarPricesMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public BazaarPricesMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Bazaar prices"; }
+    protected override bool LiveRefresh => true;
+    public override void OnBack() { _ctx.BazaarOpen(); base.OnBack(); }
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry> { new("Done (open the bazaar)", () => { _ctx.BazaarOpen(); Manager.CloseAll(); }) };
+        if (ws is not null)
+        {
+            var rows = new List<(byte slot, ushort id)>();
+            try { foreach (var kv in ws.Inventory) if (kv.Key.container == 0 && kv.Key.slot != 0 && kv.Value != 0) rows.Add((kv.Key.slot, kv.Value)); } catch { }
+            rows.Sort((a, b) => a.slot.CompareTo(b.slot));
+            foreach (var (slot, id) in rows)
+            {
+                string nm = GameData.ItemName(id);
+                uint price = ws.InventoryBazaarPrice.TryGetValue((0, slot), out var bp) ? bp : 0;
+                byte s = slot;
+                list.Add(new MenuEntry(price > 0 ? $"{nm,-24} {price,10:N0}g" : nm, () =>
+                {
+                    Manager.CloseAll();
+                    _ctx.CaptureNextLine($"Price for {nm}? Type a number (0 takes it off).", text =>
+                    {
+                        if (uint.TryParse(text.Trim().Replace(",", ""), out var p)) _ctx.BazaarPrice(s, p);
+                        _ctx.BazaarOpen();
+                    });
+                }));
+            }
+        }
+        SetEntries(list);
     }
 }
 
@@ -1303,7 +2146,6 @@ public partial class BazaarMenu : MenuPanel
 /// own zoneutils::GetCurrentRegion switch, so it is the real grouping rather than a guess.
 public partial class WorldMapMenu : MenuPanel
 {
-    private static readonly string[] Owners = { "San d'Oria", "Bastok", "Windurst", "Beastmen", "unclaimed" };
 
     private readonly MenuContext _ctx;
     private readonly int _region;   // -1 = the region list
@@ -1337,7 +2179,7 @@ public partial class WorldMapMenu : MenuPanel
                 {
                     byte o = ws.ConquestRegions[rid].owner;
                     if (ws.ConquestRegions[rid].influence > 0 || o != 0)
-                        owner = o < Owners.Length ? Owners[o] : $"owner {o}";
+                        owner = ConquestMenu.Owner(o);
                 }
                 string here = rid == hereRegion ? "  <" : "";
                 list.Add(new MenuEntry($"{name,-26}{kv.Value,3}{(owner.Length > 0 ? "  " + owner : "")}{here}",
@@ -1398,12 +2240,8 @@ public partial class GatheringMenu : MenuPanel
         {
             var g = ws.FishGame;
             list.Add(new MenuEntry($"Hooked  stamina {g.stamina}  {g.time}s").Off());
-            list.Add(new MenuEntry("Reel (check hook)", () => { _ctx.FishingAction(2); Populate(); },
-                "Mini-game mode 2. Tests whether the hook is still set."));
             list.Add(new MenuEntry("Release", () => { _ctx.FishingAction(4); Manager.CloseAll(); },
-                "Mini-game mode 4. Lets the catch go without landing it."));
-            list.Add(new MenuEntry("Give up", () => { _ctx.FishingAction(3); Manager.CloseAll(); },
-                "Mini-game mode 3. Ends the mini-game."));
+                "Mini-game mode 4. Lets the catch go without landing it. The fight itself runs on the arrow keys."));
         }
         else list.Add(new MenuEntry("(nothing on the line)").Off());
 
@@ -1434,11 +2272,13 @@ public partial class GatheringMenu : MenuPanel
 /// regions, each nation's share, conquest points, days to the next tally, and Besieged's imperial standing.
 public partial class ConquestMenu : MenuPanel
 {
-    private static readonly string[] Owners = { "San d'Oria", "Bastok", "Windurst", "Beastmen", "unclaimed" };
-    private static string Owner(byte o) => o < Owners.Length ? Owners[o] : $"owner {o}";
+    // The server writes the owner as its nation number plus one (0x05e_conquest.cpp), so 0 is nobody.
+    private static readonly string[] Owners = { "unclaimed", "San d'Oria", "Bastok", "Windurst", "Beastmen" };
+    public static string Owner(byte o) => o < Owners.Length ? Owners[o] : $"owner {o}";
 
     private readonly MenuContext _ctx;
-    public ConquestMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Conquest"; }
+    public ConquestMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Conquest"; ctx.RequestConquest(); }
+    protected override bool LiveRefresh => true;   // the 0x05E reply lands after the window opens
     protected override bool UseDetail => true;
     protected override int ListWidth => 400;
 
@@ -1452,6 +2292,8 @@ public partial class ConquestMenu : MenuPanel
             SetEntries(list);
             return;
         }
+        list.Add(new MenuEntry("Colonization (Adoulin)...", () => Manager.Open(new ColonizationMenu(_ctx))));
+        list.Add(new MenuEntry("Besieged (Aht Urhgan)...", () => Manager.Open(new BesiegedMenu(_ctx))));
         list.Add(new MenuEntry($"Conquest points: {ws.ConquestPoints:N0}").Off());
         list.Add(new MenuEntry($"Next tally in {ws.ConquestNextTally} day(s)").Off());
         // Split rather than one wide row: the panel clips, and a clipped percentage sign reads as a wrong number.
@@ -1471,6 +2313,77 @@ public partial class ConquestMenu : MenuPanel
         }
         SetEntries(list);
         SetTitle($"Conquest  ({ws.ConquestPoints:N0} points)");
+    }
+}
+
+/// Adoulin colonization and the coalitions, from the 0x071 the conquest request also brings back.
+/// Besieged, from 0x05E's besieged block: the Astral Candescence, the Empire's orders and each beastman
+/// stronghold's orders, forces, level, mirrors and prisoners (Region Info > Besieged).
+public partial class BesiegedMenu : MenuPanel
+{
+    // besieged_system.h: the strongholds in order, the Empire's orders and the beastmen's.
+    private static readonly string[] Holders = { "Al Zahbi", "Mamook (Mamool Ja)", "Halvung (Trolls)", "Arrapago (Undead Swarm)" };
+    private static readonly string[] Strongholds = { "Mamook (Mamool Ja)", "Halvung (Trolls)", "Arrapago (Undead Swarm)" };
+    private static readonly string[] EmpireOrders = { "Defend Al Zahbi", "Intercept enemy forces", "Infiltrate enemy base" };
+    private static readonly string[] BeastmenOrders = { "Training", "Advancing", "Attacking", "Retreating", "Defending", "Preparing" };
+    private static string Name(string[] names, int i) => i < names.Length ? names[i] : $"({i})";
+
+    private readonly MenuContext _ctx;
+    public BesiegedMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Besieged"; ctx.RequestConquest(); }
+    protected override bool LiveRefresh => true;
+    protected override int ListWidth => 420;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || !ws.BesiegedKnown)
+            list.Add(new MenuEntry("(not received yet)").Off());
+        else
+        {
+            list.Add(new MenuEntry($"Astral Candescence: {Name(Holders, ws.AstralCandescence)}").Off());
+            list.Add(new MenuEntry($"Orders: {Name(EmpireOrders, ws.AlZahbiOrders)}").Off());
+            list.Add(new MenuEntry($"Imperial standing: {ws.ImperialStanding:N0}").Off());
+            for (int i = 0; i < 3; i++)
+            {
+                var s = ws.Strongholds[i];
+                list.Add(new MenuEntry($"- {Strongholds[i]} -").Off());
+                list.Add(new MenuEntry($"Level {s.Level}, {Name(BeastmenOrders, s.Orders)}, forces {s.Forces}").Off());
+                list.Add(new MenuEntry($"Mirrors {s.Mirrors}{(s.MirrorDestroyed ? " (one destroyed)" : "")}, prisoners {s.Prisoners}").Off());
+            }
+        }
+        SetEntries(list);
+    }
+}
+
+public partial class ColonizationMenu : MenuPanel
+{
+    private static readonly string[] Coalitions = { "Pioneers", "Peacekeepers", "Couriers", "Scouts", "Inventors", "Mummers" };
+    private static readonly string[] Zones =
+        { "Yahse Hunting Grounds", "Ceizak Battlegrounds", "Foret de Hennetiel", "Yorcia Weald",
+          "Morimar Basalt Fields", "Marjami Ravine", "Kamihr Drifts", "Ra'Kaznar" };
+    private readonly MenuContext _ctx;
+    public ColonizationMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Colonization"; ctx.RequestConquest(); }
+    protected override bool LiveRefresh => true;
+    protected override int ListWidth => 420;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || !ws.ColonizationKnown)
+            list.Add(new MenuEntry("(not received yet)").Off());
+        else
+        {
+            list.Add(new MenuEntry($"Bayld: {ws.Bayld:N0}").Off());
+            list.Add(new MenuEntry("- coalition ranks -").Off());
+            for (int i = 0; i < 6; i++) list.Add(new MenuEntry($"{Coalitions[i],-14} {ws.CoalitionRanks[i]}").Off());
+            list.Add(new MenuEntry("- colonization -").Off());
+            for (int z = 0; z < 8; z++)
+            {
+                var (rate, biv, max) = ws.Colonization[z];
+                list.Add(new MenuEntry($"{Zones[z],-22} {rate}%  bivouacs {biv}/{max}").Off());
+            }
+        }
+        SetEntries(list);
     }
 }
 
@@ -1500,6 +2413,7 @@ public partial class SynthesisMenu : MenuPanel
 
         if (_crystal == 0)
         {
+            list.Add(new MenuEntry("History and favourites...", () => Manager.Open(new SynthLogMenu(_ctx))));
             list.Add(new MenuEntry("- choose a crystal -").Off());
             int n = 0;
             if (ws is not null)
@@ -1522,6 +2436,7 @@ public partial class SynthesisMenu : MenuPanel
             return;
         }
 
+        list.Add(new MenuEntry("History and favourites...", () => Manager.Open(new SynthLogMenu(_ctx))));
         list.Add(new MenuEntry($"Crystal: {GameData.ItemName(_crystal)}  (Enter to change)",
             () => { _crystal = 0; _mats.Clear(); Populate(); }));
         list.Add(_mats.Count > 0
@@ -1546,13 +2461,17 @@ public partial class SynthesisMenu : MenuPanel
                     if (kv.Key.container != 0 || kv.Value == 0 || kv.Key.slot == 0) continue;
                     if (IsCrystal(kv.Value)) continue;
                     ushort id = kv.Value; byte slot = kv.Key.slot;
-                    bool already = _mats.Exists(m => m.slot == slot);
+                    // A recipe can take several of one item from the same stack (four beastcoins for a
+                    // bronze ingot), so a stack stays available until all of it is in.
+                    int used = _mats.Count(m => m.slot == slot);
+                    int have = ws.InventoryQty.TryGetValue(kv.Key, out var hq) ? hq : 1;
+                    bool spent = used >= have;
                     var info = GameData.Items.TryGetValue(id, out var ii)
                         ? ii : new GameData.ItemInfo(GameData.ItemName(id), "", "", 1, "");
-                    var e = new MenuEntry($"{info.Name,-26}{(already ? "  (added)" : "")}",
-                        already || _mats.Count >= 8 ? null : () => { _mats.Add((id, slot)); Populate(); },
+                    var e = new MenuEntry($"{info.Name,-26}{(used > 0 ? $"  ({used}/{have} added)" : "")}",
+                        spent || _mats.Count >= 8 ? null : () => { _mats.Add((id, slot)); Populate(); },
                         $"[b]{info.Name}[/b]\n\n{info.Desc}");
-                    if (already || _mats.Count >= 8) e.Off();
+                    if (spent || _mats.Count >= 8) e.Off();
                     list.Add(e);
                 }
             }
@@ -1563,6 +2482,121 @@ public partial class SynthesisMenu : MenuPanel
     }
 }
 
+/// The guild recipe book (0x058 out, 0x031 back): the crafts you have any skill in, then a page of what
+/// you can make at your rank, then one recipe's materials. The server holds the recipes, so nothing here
+/// is a local table.
+public partial class RecipesMenu : MenuPanel
+{
+    // Packet craft number -> the skill id that holds your level in it (Woodworking 1 is skill 49).
+    private static readonly string[] Crafts =
+        { "", "Woodworking", "Smithing", "Goldsmithing", "Clothcraft", "Leathercraft", "Bonecraft", "Alchemy", "Cooking" };
+
+    private readonly MenuContext _ctx;
+    private readonly int _craft;      // 0 = the craft list
+    private readonly int _recipe;     // -1 = the recipe list, else which one on the page
+    public RecipesMenu(MenuContext ctx, int craft = 0, int recipe = -1)
+    {
+        _ctx = ctx; _craft = craft; _recipe = recipe;
+        TitleText = craft == 0 ? "Recipes" : Crafts[craft];
+        if (craft != 0) Ask();
+    }
+    protected override bool LiveRefresh => true;
+    protected override int ListWidth => 420;
+
+    private (int level, int rank) Skill()
+    {
+        var ws = _ctx.State();
+        ushort raw = ws?.Skills[48 + _craft] ?? 0;      // craft skills run 49..57 for crafts 1..9
+        return (ws?.SkillLevel(48 + _craft) ?? 0, raw & 0x1F);
+    }
+
+    private void Ask()
+    {
+        var (level, rank) = Skill();
+        if (_recipe < 0) _ctx.RequestRecipe((ushort)_craft, (ushort)level, 2, 0, 0, (ushort)rank);
+        else _ctx.RequestRecipe((ushort)_craft, (ushort)level, 3, 0, (ushort)_recipe, (ushort)rank);
+    }
+
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (_craft == 0)
+        {
+            for (int c = 1; c < Crafts.Length; c++)
+            {
+                int cc = c;
+                ushort raw = ws?.Skills[48 + c] ?? 0;
+                int lvl = ws?.SkillLevel(48 + c) ?? 0;
+                var e = new MenuEntry($"{Crafts[c],-14} {(raw == 0 ? "-" : lvl.ToString())}",
+                                      () => Manager.Open(new RecipesMenu(_ctx, cc)));
+                if (raw == 0) e.Off();      // a craft you have never touched has no recipes to show
+                list.Add(e);
+            }
+            SetEntries(list);
+            return;
+        }
+        if (ws is null) { list.Add(new MenuEntry("(no character)").Off()); SetEntries(list); return; }
+        if (_recipe < 0)
+        {
+            ushort[] ids;
+            lock (ws.RecipeList) ids = ws.RecipeList.ToArray();
+            for (int i = 0; i < ids.Length; i++)
+            {
+                int idx = i;
+                list.Add(new MenuEntry(GameData.ItemName(ids[i]), () => Manager.Open(new RecipesMenu(_ctx, _craft, idx))));
+            }
+            if (ids.Length == 0) list.Add(new MenuEntry("(nothing at your rank, or no reply yet)").Off());
+            SetTitle($"{Crafts[_craft]}  ({ids.Length})");
+        }
+        else
+        {
+            (ushort Item, ushort Count)[] mats;
+            ushort product;
+            lock (ws.RecipeList) { mats = ws.RecipeMaterials.ToArray(); product = ws.RecipeProduct; }
+            list.Add(new MenuEntry($"Makes: {(product == 0 ? "(waiting)" : GameData.ItemName(product))}").Off());
+            if (product != 0)
+            {
+                var (_, rank) = Skill();
+                string pname = GameData.ItemName(product);
+                int craft = _craft, idx = _recipe;
+                list.Add(new MenuEntry("Add to / remove from favourites",
+                    () => Vellichor.Controls.SynthLog.ToggleFavourite(craft, rank, idx, pname)));
+            }
+            foreach (var (item, count) in mats)
+                list.Add(new MenuEntry($"  {GameData.ItemName(item)}{(count > 1 ? $" x{count}" : "")}").Off());
+            if (mats.Length == 0) list.Add(new MenuEntry("(no materials sent yet)").Off());
+            SetTitle(Crafts[_craft]);
+        }
+        SetEntries(list);
+    }
+}
+
+/// What you have tried to make lately and the recipes you keep coming back to. Retail's synthesis menu has
+/// both; the server sends neither, so they are the client's own lists (Vellichor.Controls.SynthLog).
+public partial class SynthLogMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public SynthLogMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Synthesis history"; }
+    protected override bool LiveRefresh => true;
+    protected override int ListWidth => 400;
+    protected override void Populate()
+    {
+        var list = new List<MenuEntry> { new MenuEntry("- last ten attempts -").Off() };
+        foreach (var a in Vellichor.Controls.SynthLog.RecentAttempts)
+            list.Add(new MenuEntry($"{(a.Item == 0 ? "(lost)" : GameData.ItemName(a.Item)),-26}{(a.Success ? "made" : "failed")}").Off());
+        if (Vellichor.Controls.SynthLog.RecentAttempts.Count == 0) list.Add(new MenuEntry("(nothing yet)").Off());
+        list.Add(new MenuEntry("- favourites -").Off());
+        foreach (var f in Vellichor.Controls.SynthLog.SavedRecipes)
+        {
+            var fav = f;
+            list.Add(new MenuEntry(f.Name, () => Manager.Open(new RecipesMenu(_ctx, fav.Craft, fav.Index))));
+        }
+        if (Vellichor.Controls.SynthLog.SavedRecipes.Count == 0) list.Add(new MenuEntry("(none saved)").Off());
+        SetEntries(list);
+    }
+}
+
 /// Mounts. The owned set is a bitmask on 0x0AE, so this lists only what the character actually has and
 /// says so plainly when the server has not sent the table yet. Summoning is refused in zones that ban it,
 /// which the server answers with its own message.
@@ -1570,6 +2604,7 @@ public partial class MountsMenu : MenuPanel
 {
     private readonly MenuContext _ctx;
     public MountsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Mounts"; }
+    protected override bool LiveRefresh => true;   // 0x0AE can land after the window opens
     protected override int ListWidth => 320;
     protected override void Populate()
     {
@@ -1743,6 +2778,8 @@ public partial class MeritsMenu : MenuPanel
     { _ctx = ctx; _category = category; TitleText = category ?? "Merits"; }
     protected override bool UseDetail => true;
     protected override int ListWidth => 380;
+    // The mode switch and merit purchases come back from the server a moment later; redraw when they do.
+    protected override bool LiveRefresh => true;
 
     protected override void Populate()
     {
@@ -1757,9 +2794,14 @@ public partial class MeritsMenu : MenuPanel
         {
             list.Add(new MenuEntry($"Merit points: {ws.MeritPoints} / {ws.MaxMeritPoints}").Off());
             list.Add(new MenuEntry($"Limit points: {ws.LimitPoints} / 10000").Off());
-            list.Add(new MenuEntry(ws.MeritModeEnabled ? "Mode: limit points  (Enter for experience)"
-                                                       : "Mode: experience  (Enter for limit points)",
-                () => { _ctx.SetMeritMode(!ws.MeritModeEnabled); Populate(); }));
+            // The server only reports limit-point mode when the character can use it (level 75 and the Limit
+            // Breaker key item), so without that the switch would be sent and read back as experience.
+            if (!ws.CanUseMeritMode)
+                list.Add(new MenuEntry("Mode: experience  (needs level 75 and the Limit Breaker key item)").Off());
+            else
+                list.Add(new MenuEntry(ws.MeritModeEnabled ? "Mode: limit points  (Enter for experience)"
+                                                           : "Mode: experience  (Enter for limit points)",
+                    () => { _ctx.SetMeritMode(!ws.MeritModeEnabled); Populate(); }));
             var cats = new System.Collections.Generic.SortedDictionary<string, int>(System.StringComparer.Ordinal);
             foreach (var kv in rows)
             {
@@ -1772,7 +2814,7 @@ public partial class MeritsMenu : MenuPanel
                 string cat = kv.Key;
                 list.Add(new MenuEntry($"{cat,-24} {kv.Value} spent", () => Manager.Open(new MeritsMenu(_ctx, cat))));
             }
-            if (cats.Count == 0) list.Add(new MenuEntry("(no merit data — open the merit screen in game)").Off());
+            if (cats.Count == 0) list.Add(new MenuEntry("(no merits yet: the server sends them from level 75)").Off());
             SetEntries(list);
             SetTitle($"Merits  ({ws.MeritPoints}/{ws.MaxMeritPoints})");
             return;
@@ -1826,7 +2868,7 @@ public partial class JobPointsMenu : MenuPanel
                     $"[b]{GameData.Job(j)}[/b]\ncapacity points {pool.capacity}/30000\n" +
                     $"unspent job points {pool.current}\ntotal spent {pool.spent}"));
             }
-            if (list.Count <= 1) list.Add(new MenuEntry("(no job point data yet — press Refresh)").Off());
+            if (list.Count <= 1) list.Add(new MenuEntry("(no job point data yet. Press Refresh.)").Off());
             SetEntries(list);
             SetTitle("Job points");
             return;
@@ -1969,8 +3011,47 @@ public partial class AuctionItemMenu : MenuPanel
 /// Player search (/sea and /who). Filters are held on the menu, the query runs on a background thread
 /// against the search server, and the result rows refresh as they arrive. Race and nation ids follow the
 /// same numbering the wire uses.
+/// Search > Edit Comment: pick what the comment is about, then type it in the chat line (or leave it
+/// empty to clear). The categories are the server's comment types.
+public partial class SearchCommentMenu : MenuPanel
+{
+    internal static readonly (string Name, uint Type)[] Kinds =
+    {
+        ("Exp. party: seeking a party", 0x11), ("Exp. party: looking for members", 0x12), ("Exp. party: other", 0x13),
+        ("Battle content: seeking a party", 0x21), ("Battle content: looking for members", 0x22), ("Battle content: other", 0x23),
+        ("Missions and quests: seeking a party", 0x31), ("Missions and quests: looking for members", 0x32), ("Missions and quests: other", 0x33),
+        ("Items: want to sell", 0x41), ("Items: want to buy", 0x42), ("Items: other", 0x43),
+        ("Linkshell: looking for one", 0x51), ("Linkshell: recruiting", 0x52), ("Linkshell: other", 0x53),
+        ("Looking for friends", 0x61), ("Others", 0x73),
+    };
+    private readonly MenuContext _ctx;
+    public SearchCommentMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Search comment"; }
+    protected override int ListWidth => 380;
+    protected override void Populate()
+    {
+        var list = new List<MenuEntry>
+        {
+            new MenuEntry("Clear comment", () => { _ctx.SetSearchComment("", 0); Manager.CloseAll(); }),
+        };
+        foreach (var (name, type) in Kinds)
+        {
+            uint t = type;
+            list.Add(new MenuEntry(name, () =>
+            {
+                _ctx.CaptureNextLine("Type your search comment and press Enter.", text => _ctx.SetSearchComment(text, t));
+                Manager.CloseAll();
+            }));
+        }
+        SetEntries(list);
+        SetTitle("Search comment");
+    }
+}
+
 public partial class SearchMenu : MenuPanel
 {
+    // The race filter is by people, 0 to 4 (the search server's own grouping); a result's race is the
+    // model race, 1 to 8.
+    private static readonly string[] RaceFilters = { "Hume", "Elvaan", "Tarutaru", "Mithra", "Galka" };
     private static readonly string[] Races =
         { "Hume M", "Hume F", "Elvaan M", "Elvaan F", "Tarutaru M", "Tarutaru F", "Mithra", "Galka" };
     private static readonly string[] Nations = { "San d'Oria", "Bastok", "Windurst" };
@@ -1980,7 +3061,17 @@ public partial class SearchMenu : MenuPanel
     public SearchMenu(MenuContext ctx, Vellichor.Net.SearchClient.Query? q = null)
     { _ctx = ctx; _q = q ?? new Vellichor.Net.SearchClient.Query(); TitleText = "Search"; }
     protected override bool UseDetail => true;
+    protected override bool LiveRefresh => true;   // results land after the search is sent
     protected override int ListWidth => 460; // name + jobs + zone in one row
+
+    // A comment category is named after its first comment type ("Items: want to sell" -> "Items").
+    private string CommentLabel()
+    {
+        if (_q.CommentType is not uint ct) return "any";
+        foreach (var (name, type) in SearchCommentMenu.Kinds)
+            if ((type & 0xF0) == ct) { int c = name.IndexOf(':'); return c > 0 ? name[..c] : name; }
+        return $"0x{ct:X2}";
+    }
 
     private string LevelLabel() =>
         _q.MinLevel is null && _q.MaxLevel is null ? "any" : $"{_q.MinLevel ?? 1}-{_q.MaxLevel ?? 99}";
@@ -1990,12 +3081,14 @@ public partial class SearchMenu : MenuPanel
         var list = new List<MenuEntry>
         {
             new MenuEntry("Search now", () => { _ctx.RunSearch(_q); Populate(); }),
+            new MenuEntry("Edit comment...", () => Manager.Open(new SearchCommentMenu(_ctx)),
+                "[b]Search comment[/b]\n\nWhat other players see next to your name in a search."),
             new MenuEntry($"Job:    {(_q.Job is byte j ? GameData.Job(j) : "any")}",
                 () => Manager.Open(new SearchJobMenu(_ctx, _q))),
             new MenuEntry($"Level:  {LevelLabel()}", () => Manager.Open(new SearchLevelMenu(_ctx, _q))),
-            new MenuEntry($"Race:   {(_q.Race is byte rc && rc < Races.Length ? Races[rc] : "any")}", () =>
+            new MenuEntry($"Race:   {(_q.Race is byte rc && rc < RaceFilters.Length ? RaceFilters[rc] : "any")}", () =>
             {
-                _q.Race = _q.Race is null ? (byte)0 : _q.Race == Races.Length - 1 ? null : (byte)(_q.Race + 1);
+                _q.Race = _q.Race is null ? (byte)0 : _q.Race == RaceFilters.Length - 1 ? null : (byte)(_q.Race + 1);
                 Populate();
             }),
             new MenuEntry($"Nation: {(_q.Nation is byte na && na < Nations.Length ? Nations[na] : "any")}", () =>
@@ -2003,9 +3096,61 @@ public partial class SearchMenu : MenuPanel
                 _q.Nation = _q.Nation is null ? (byte)0 : _q.Nation == Nations.Length - 1 ? null : (byte)(_q.Nation + 1);
                 Populate();
             }),
+            new MenuEntry($"Name:   {_q.Name ?? "any"}", () =>
+            {
+                Manager.CloseAll();
+                _ctx.CaptureNextLine("Type the name (or its first letters) to search for.", text =>
+                {
+                    _q.Name = text.Trim().Length > 0 ? text.Trim() : null;
+                    Manager.Open(new SearchMenu(_ctx, _q));
+                });
+            }),
+            new MenuEntry($"Area:   {(_q.Areas.Length > 0 ? Vellichor.Render.ZoneCatalog.NameFor(_q.Areas[0]) ?? $"zone {_q.Areas[0]}" : "any")}", () =>
+            {
+                ushort here = _ctx.State()?.ZoneId ?? 0;
+                _q.Areas = _q.Areas.Length > 0 || here == 0 ? System.Array.Empty<ushort>() : new[] { here };
+                Populate();
+            }),
+            new MenuEntry($"Rank:   {(_q.MinRank is byte r0 ? $"{r0}-{_q.MaxRank}" : "any")}", () =>
+            {
+                (byte? lo, byte? hi) next = _q.MinRank switch
+                {
+                    null => (1, 3), 1 => (4, 6), 4 => (7, 10), _ => (null, null),
+                };
+                (_q.MinRank, _q.MaxRank) = next;
+                Populate();
+            }),
+            new MenuEntry($"Linkshell: {(_q.LinkshellId is uint li ? $"#{li}" : "any")}", () =>
+            {
+                // Cycle through the linkshells worn (retail's "LS" and "LS2" search), then back to any.
+                var ws = _ctx.State();
+                var ids = new List<uint>();
+                if (ws is not null)
+                    foreach (var w in ws.LinkshellWorn)
+                        if (w.Slot != 0 && ws.InventoryLinkshellId.TryGetValue((w.Bag, w.Slot), out var id) && !ids.Contains(id)) ids.Add(id);
+                int at = _q.LinkshellId is uint cur ? ids.IndexOf(cur) : -1;
+                _q.LinkshellId = at + 1 < ids.Count ? ids[at + 1] : null;
+                Populate();
+            }),
+            new MenuEntry($"Unity:  {(_q.Flags is uint uf && uf >> 22 is > 0 and <= 11 ? UnityMenu.Leaders[(uf >> 22) - 1] : "any")}", () =>
+            {
+                // The server matches a unity in the flags entry's top bits (flags >> 22 against the member's
+                // leader, 1 Pieuje to 11 Sylvie); cycle the eleven, then back to any.
+                uint leader = _q.Flags is uint f ? f >> 22 : 0;
+                _q.Flags = leader >= 11 ? null : (leader + 1) << 22;
+                Populate();
+            }),
+            new MenuEntry($"Comment: {CommentLabel()}", () =>
+            {
+                // Cycle the categories the comment types fall in (0x10 to 0x70), then back to any.
+                _q.CommentType = _q.CommentType is null ? 0x10u : _q.CommentType >= 0x70 ? null : _q.CommentType + 0x10;
+                Populate();
+            }),
             new MenuEntry("Clear filters", () =>
             {
                 _q.Job = null; _q.MinLevel = null; _q.MaxLevel = null; _q.Race = null; _q.Nation = null; _q.Name = null;
+                _q.Areas = System.Array.Empty<ushort>(); _q.MinRank = null; _q.MaxRank = null; _q.CommentType = null;
+                _q.LinkshellId = null;
                 Populate();
             }),
             new MenuEntry($"[ {_ctx.SearchStatus()} ]").Off(),
@@ -2018,7 +3163,7 @@ public partial class SearchMenu : MenuPanel
                                        : $"{GameData.Job(r.MainJob)}{r.MainLvl}";
             list.Add(new MenuEntry($"{r.Name,-16} {jobs,-14} {zone}", null,
                 $"[b]{r.Name}[/b]\n{jobs}\n[color=#aaa]{zone}[/color]\n" +
-                $"race {(r.Race < Races.Length ? Races[r.Race] : r.Race.ToString())}  rank {r.Rank}\n" +
+                $"race {(r.Race is >= 1 and <= 8 ? Races[r.Race - 1] : r.Race.ToString())}  rank {r.Rank}\n" +
                 $"[color=#777]id {r.Id}  flags {r.Flags1:X4}/{r.Flags2:X8}[/color]"));
         }
         SetEntries(list);
@@ -2233,7 +3378,7 @@ public partial class JobChangeMenu : MenuPanel
             else
                 list.Add(new MenuEntry(label, () => { _ctx.ChangeJob(_main, job); Manager.CloseAll(); }));
         }
-        if (_main != 0) list.Insert(0, new MenuEntry($"— support job for {GameData.Job(_main)} —").Off());
+        if (_main != 0) list.Insert(0, new MenuEntry($"Support job for {GameData.Job(_main)}").Off());
         SetEntries(list);
         SetTitle(_main == 0 ? "Change job: main" : $"Change job: {GameData.Job(_main)} / sub");
     }
@@ -2247,11 +3392,15 @@ public partial class MacrosMenu : MenuPanel
     private readonly int _palette;
     public MacrosMenu(MenuContext ctx, int palette = 0) { _ctx = ctx; _palette = palette; TitleText = "Macros"; }
     protected override bool UseDetail => true;
+    protected override bool LiveRefresh => true;   // editing a slot changes rows under us
     protected override void Populate()
     {
+        var M = typeof(Vellichor.Controls.Macros);
+        int book = Vellichor.Controls.Macros.CurrentBook, set = Vellichor.Controls.Macros.CurrentSet;
         var list = new List<MenuEntry>
         {
-            new($"Switch to {Vellichor.Controls.Macros.PaletteName(_palette == 0 ? 1 : 0)} palette",
+            new($"Book {book}, set {set}  (change...)", () => Manager.Open(new MacroBookMenu(_ctx))),
+            new($"Switch to {Vellichor.Controls.Macros.PaletteName(_palette == 0 ? 1 : 0)} bar",
                 () => { Manager.Back(); Manager.Open(new MacrosMenu(_ctx, _palette == 0 ? 1 : 0)); }),
         };
         for (int i = 0; i < Vellichor.Controls.Macros.Slots; i++)
@@ -2262,11 +3411,807 @@ public partial class MacrosMenu : MenuPanel
             string label = string.IsNullOrEmpty(m.Name) ? "(empty)" : m.Name;
             string detail = m.Lines.Count == 0 ? "[color=#888](empty slot)[/color]"
                 : $"[b]{m.Name}[/b]\n[color=#aaa]{key}[/color]\n\n" + string.Join("\n", m.Lines);
-            var e = new MenuEntry($"{key,-8} {label}", () => { _ctx.RunMacro(_palette, slot); Manager.CloseAll(); }, detail);
-            if (m.Lines.Count == 0) e.Off();
-            list.Add(e);
+            list.Add(new MenuEntry($"{key,-8} {label}", () => Manager.Open(new MacroSlotMenu(_ctx, _palette, slot)), detail));
         }
         SetEntries(list);
-        SetTitle($"Macros  ({Vellichor.Controls.Macros.PaletteName(_palette)})");
+        SetTitle($"Macros  (book {book} set {set}, {Vellichor.Controls.Macros.PaletteName(_palette)})");
+    }
+}
+
+/// Which macro book and set the keys are bound to. Retail has 40 books of 10 sets; changing the set swaps
+/// both bars at once.
+public partial class MacroBookMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly int _book;   // 0 = the book list
+    public MacroBookMenu(MenuContext ctx, int book = 0) { _ctx = ctx; _book = book; TitleText = book == 0 ? "Macro books" : $"Book {book}"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var list = new List<MenuEntry>();
+        if (_book == 0)
+        {
+            for (int b = 1; b <= Vellichor.Controls.Macros.Books; b++)
+            {
+                int bb = b, used = 0;
+                for (int t = 1; t <= Vellichor.Controls.Macros.SetsPerBook; t++) used += Vellichor.Controls.Macros.FilledIn(b, t);
+                string mark = b == Vellichor.Controls.Macros.CurrentBook ? "  (in use)" : "";
+                list.Add(new MenuEntry($"Book {b,-3}{(used > 0 ? $"{used} macros" : "empty"),-12}{mark}",
+                                       () => Manager.Open(new MacroBookMenu(_ctx, bb))));
+            }
+            SetEntries(list);
+            return;
+        }
+        for (int t = 1; t <= Vellichor.Controls.Macros.SetsPerBook; t++)
+        {
+            int tt = t;
+            int used = Vellichor.Controls.Macros.FilledIn(_book, t);
+            bool here = _book == Vellichor.Controls.Macros.CurrentBook && t == Vellichor.Controls.Macros.CurrentSet;
+            list.Add(new MenuEntry($"Set {t,-3}{(used > 0 ? $"{used} macros" : "empty"),-12}{(here ? "  (in use)" : "")}",
+                () =>
+                {
+                    Vellichor.Controls.Macros.UseBook(_book);
+                    Vellichor.Controls.Macros.UseSet(tt);
+                    Manager.Back();
+                }));
+        }
+        SetEntries(list);
+    }
+}
+
+/// One macro slot: run it, rename it, add a line, or clear it. Retail's editor is a grid of text boxes;
+/// this types one line at a time through the chat box, which is the text entry this client has.
+public partial class MacroSlotMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly int _palette, _slot;
+    public MacroSlotMenu(MenuContext ctx, int palette, int slot)
+    {
+        _ctx = ctx; _palette = palette; _slot = slot;
+        TitleText = $"{Vellichor.Controls.Macros.PaletteName(palette)}+{(slot + 1) % 10}";
+    }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var m = Vellichor.Controls.Macros.Get(_palette, _slot);
+        var list = new List<MenuEntry>();
+        if (m.Lines.Count > 0)
+            list.Add(new MenuEntry($"Run \"{m.Name}\"", () => { _ctx.RunMacro(_palette, _slot); Manager.CloseAll(); }));
+        list.Add(new MenuEntry("Rename...", () =>
+        {
+            Manager.CloseAll();
+            _ctx.CaptureNextLine("Type a name for this macro.", text =>
+                Vellichor.Controls.Macros.Set(_palette, _slot, text.Trim(), m.Lines));
+        }));
+        if (m.Lines.Count < Vellichor.Controls.Macros.MaxLines)
+            list.Add(new MenuEntry("Add a line...", () =>
+            {
+                Manager.CloseAll();
+                _ctx.CaptureNextLine("Type the command line to add (for example /echo hello).", text =>
+                {
+                    var lines = new List<string>(m.Lines) { text.Trim() };
+                    Vellichor.Controls.Macros.Set(_palette, _slot, m.Name.Length > 0 ? m.Name : text.Trim(), lines);
+                });
+            }));
+        if (m.Lines.Count > 0 || m.Name.Length > 0)
+            list.Add(new MenuEntry("Clear this slot", () =>
+            {
+                Vellichor.Controls.Macros.Set(_palette, _slot, "", System.Array.Empty<string>());
+                Manager.Back();
+            }));
+        list.Add(new MenuEntry("- lines -").Off());
+        foreach (var l in m.Lines) list.Add(new MenuEntry($"  {l}").Off());
+        if (m.Lines.Count == 0) list.Add(new MenuEntry("  (none)").Off());
+        SetEntries(list);
+    }
+}
+
+/// The Mog House services the moogle offers: rearranging furniture, gardening, and the three things the
+/// 0x0CB command covers (opening the room to visitors, closing it, and remodelling the second floor).
+/// The server refuses every one of them unless the character is standing in their own Mog House.
+public partial class MogHouseMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public MogHouseMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Mog House"; }
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        bool inside = ws is not null && ws.MogHouseModel != 0;
+        var list = new List<MenuEntry>
+        {
+            new("Layout", () => Manager.Open(new MogLayoutMenu(_ctx))),
+            new("Gardening", () => Manager.Open(new MogGardenMenu(_ctx))),
+            new("Remodel", () => Manager.Open(new MogRemodelMenu(_ctx))),
+            new("Open Mog House", () => { _ctx.MogCommand(1, 0); Manager.Back(); }),
+            new("Close Mog House", () => { _ctx.MogCommand(2, 1); Manager.Back(); }),
+        };
+        if (!inside) { foreach (var e in list) e.Off(); list.Insert(0, new MenuEntry("(stand in your Mog House)").Off()); }
+        SetEntries(list);
+    }
+}
+
+/// Second-floor decoration style. The server stores it in two bits of mhflag and forces a rezone when it
+/// changes while you are upstairs. The Patio needs its design document key item.
+public partial class MogRemodelMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public MogRemodelMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Remodel"; }
+    protected override void Populate() => SetEntries(new[]
+    {
+        new MenuEntry("San d'Orian style", () => { _ctx.MogCommand(5, 615); Manager.CloseAll(); }),
+        new MenuEntry("Bastokan style",    () => { _ctx.MogCommand(5, 616); Manager.CloseAll(); }),
+        new MenuEntry("Windurstian style", () => { _ctx.MogCommand(5, 617); Manager.CloseAll(); }),
+        new MenuEntry("Mog Patio",         () => { _ctx.MogCommand(5, 618); Manager.CloseAll(); }),
+    });
+}
+
+/// Item ids the Mog House cares about. The server keeps the same three lists: the pots gardening runs in,
+/// the seeds that can be planted, and the crystal range a sprout can be fed.
+internal static class MogItems
+{
+    internal static readonly ushort[] Pots = { 216, 217, 218, 219, 220, 221, 3744, 3745, 3746, 3747 };
+    internal static readonly ushort[] Seeds = { 572, 573, 574, 575, 1236, 1237, 1238, 2235 };
+    internal static bool IsPot(ushort id) => System.Array.IndexOf(Pots, id) >= 0;
+    internal static bool IsSeed(ushort id) => System.Array.IndexOf(Seeds, id) >= 0;
+    internal static bool IsCrystal(ushort id) => id is >= 4096 and <= 4111;
+    /// Furniture lives in the two Mog Safes and nowhere else.
+    internal static readonly byte[] Safes = { 1, 9 };
+
+    /// Every furnishing in the Mog Safes, newest bag first, as (container, slot, item id).
+    internal static List<(byte container, byte slot, ushort id)> Furniture(XiHeadless.Game.WorldState? ws)
+    {
+        var found = new List<(byte, byte, ushort)>();
+        if (ws is null) return found;
+        try
+        {
+            foreach (var kv in System.Linq.Enumerable.ToArray(ws.Inventory))
+            {
+                if (System.Array.IndexOf(Safes, kv.Key.container) < 0 || kv.Key.slot == 0) continue;
+                string type = GameData.Items.TryGetValue(kv.Value, out var i) ? i.Type : "";
+                if (type is "Furnishing" or "Flowerpot" or "Mannequin" || IsPot(kv.Value))
+                    found.Add((kv.Key.container, kv.Key.slot, kv.Value));
+            }
+        }
+        catch { }
+        found.Sort((a, b) => a.Item1 != b.Item1 ? a.Item1 - b.Item1 : a.Item2 - b.Item2);
+        return found;
+    }
+
+    /// The eleven gardening stages, by the server's FLOWERPOT_STAGE_TYPE order.
+    internal static string Stage(byte stage) => stage switch
+    {
+        0 => "empty",
+        1 => "just planted",
+        2 or 3 => "first sprouts",
+        4 => "first sprouts (feed a crystal)",
+        5 or 6 => "second sprouts",
+        7 => "second sprouts (feed a crystal)",
+        8 or 9 => "third sprouts",
+        10 => "ready to harvest",
+        11 => "wilted",
+        _ => $"stage {stage}",
+    };
+}
+
+/// Furnishings in the Mog Safes, each showing whether it is out on the floor and where. Picking one opens
+/// the placement editor.
+public partial class MogLayoutMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public MogLayoutMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Layout"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        foreach (var (c, s, id) in MogItems.Furniture(ws))
+        {
+            var p = ws?.FurnitureAt(c, s);
+            string where = p is null ? "" : p.Value.Installed
+                ? $"  (out: {(p.Value.SecondFloor ? "2F" : "1F")} col {p.Value.Col} row {p.Value.Row} level {p.Value.Level})"
+                : "  (in the bag)";
+            byte cc = c, ss = s; ushort iid = id;
+            bool mannequin = GameData.Items.TryGetValue(id, out var fi) && fi.Type == "Mannequin";
+            list.Add(new MenuEntry($"{GameData.ItemName(id)}{where}",
+                () => Manager.Open(mannequin
+                    ? new MogMannequinMenu(_ctx, iid, cc, ss)
+                    : (MenuPanel)new MogFurnitureMenu(_ctx, iid, cc, ss))));
+        }
+        if (list.Count == 0) list.Add(new MenuEntry("(no furnishings in your Mog Safe)").Off());
+        else list.Add(new MenuEntry("Finished rearranging", () => { _ctx.MogLayoutDone(); Manager.Back(); }));
+        SetEntries(list);
+    }
+}
+
+/// Put one furnishing down or take it back. The grid rows each advance by one on Enter and wrap, which is
+/// the whole placement UI: retail drags the piece around the room, and we have no room model to drag in.
+public partial class MogFurnitureMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly ushort _id; private readonly byte _container, _slot;
+    private byte _col, _level, _row, _rot; private bool _second;
+    private bool _loaded;
+
+    public MogFurnitureMenu(MenuContext ctx, ushort id, byte container, byte slot)
+    { _ctx = ctx; _id = id; _container = container; _slot = slot; TitleText = GameData.ItemName(id); }
+
+    /// The three rectangles the server accepts on the ground floor, and the one upstairs.
+    private bool CellValid() => _second
+        ? _row <= 25 && _col <= 91
+        : (_row <= 23 && _col <= 5) || (_row is >= 18 and <= 23 && _col is >= 6 and <= 13) || (_row <= 23 && _col is >= 14 and <= 19);
+
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var p = ws?.FurnitureAt(_container, _slot);
+        if (!_loaded && p is not null)
+        {
+            // Start from where the piece already sits, so nudging one axis keeps the rest.
+            _loaded = true; _col = p.Value.Col; _level = p.Value.Level; _row = p.Value.Row;
+            _rot = p.Value.Rotation; _second = p.Value.SecondFloor;
+        }
+        bool placed = p?.Installed == true;
+        var list = new List<MenuEntry>
+        {
+            new($"Floor: {(_second ? "2nd" : "1st")}", () => { _second = !_second; Populate(); }),
+            new($"Column: {_col}", () => { _col = (byte)((_col + 1) % (_second ? 92 : 20)); Populate(); }),
+            new($"Row: {_row}", () => { _row = (byte)((_row + 1) % (_second ? 26 : 24)); Populate(); }),
+            new($"Level: {_level}", () => { _level = (byte)((_level + 1) % 10); Populate(); }),
+            new($"Rotation: {_rot}", () => { _rot = (byte)((_rot + 1) % 4); Populate(); }),
+        };
+        var place = new MenuEntry(placed ? "Move it here" : "Put it here",
+            () => { _ctx.MogPlace(_id, _container, _slot, _second, _col, _level, _row, _rot); Manager.Back(); });
+        if (!CellValid()) { place = new MenuEntry("Put it here  (no space there)"); place.Off(); }
+        list.Add(place);
+        if (placed) list.Add(new MenuEntry("Back into the bag",
+            () => { _ctx.MogStore(_id, _container, _slot); Manager.Back(); }));
+        SetEntries(list);
+        SetTitle($"{GameData.ItemName(_id)}  ({(placed ? "out" : "in the bag")})");
+    }
+}
+
+/// The flowerpots you own, with what is growing in each.
+public partial class MogGardenMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public MogGardenMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Gardening"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        foreach (var (c, s, id) in MogItems.Furniture(ws))
+        {
+            if (!MogItems.IsPot(id)) continue;
+            var pot = ws?.PotAt(c, s);
+            string state = pot is null ? "" : $"  ({MogItems.Stage(pot.Value.Stage)}{(pot.Value.Dried ? ", dried" : "")})";
+            byte cc = c, ss = s; ushort iid = id;
+            list.Add(new MenuEntry($"{GameData.ItemName(id)}{state}",
+                () => Manager.Open(new MogPotMenu(_ctx, iid, cc, ss))));
+        }
+        if (list.Count == 0) list.Add(new MenuEntry("(no flowerpots in your Mog Safe)").Off());
+        SetEntries(list);
+    }
+}
+
+/// One pot: examine it, feed it a seed or a crystal, harvest it, or dry it out.
+public partial class MogPotMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly ushort _id; private readonly byte _container, _slot;
+    public MogPotMenu(MenuContext ctx, ushort id, byte container, byte slot)
+    { _ctx = ctx; _id = id; _container = container; _slot = slot; TitleText = GameData.ItemName(id); }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var pot = ws?.PotAt(_container, _slot);
+        byte stage = pot?.Stage ?? 0;
+        var list = new List<MenuEntry>
+        {
+            new("Examine", () => _ctx.MogPlantCheck(_id, _container, _slot)),
+        };
+        if (stage == 0)
+            list.Add(new MenuEntry("Plant a seed", () => Manager.Open(new MogFeedMenu(_ctx, _id, _container, _slot, seeds: true))));
+        else
+        {
+            list.Add(new MenuEntry("Feed a crystal", () => Manager.Open(new MogFeedMenu(_ctx, _id, _container, _slot, seeds: false))));
+            var harvest = new MenuEntry("Harvest", () => { _ctx.MogPlantCrop(_id, _container, _slot, false); Manager.Back(); });
+            if (stage != 10) { harvest = new MenuEntry("Harvest  (not ready)"); harvest.Off(); }
+            list.Add(harvest);
+            list.Add(new MenuEntry("Throw the crop away", () => { _ctx.MogPlantCrop(_id, _container, _slot, true); Manager.Back(); }));
+            if (pot?.Dried == false && stage is > 1 and < 11)
+                list.Add(new MenuEntry("Dry the plant", () => { _ctx.MogPlantStop(_id, _container, _slot); Manager.Back(); }));
+        }
+        SetEntries(list);
+        SetTitle($"{GameData.ItemName(_id)}  ({MogItems.Stage(stage)})");
+    }
+}
+
+/// Picker of the seeds (or crystals) you are carrying, to hand the moogle for one pot.
+public partial class MogFeedMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly ushort _pot; private readonly byte _container, _slot; private readonly bool _seeds;
+    public MogFeedMenu(MenuContext ctx, ushort pot, byte container, byte slot, bool seeds)
+    { _ctx = ctx; _pot = pot; _container = container; _slot = slot; _seeds = seeds; TitleText = seeds ? "Seeds" : "Crystals"; }
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is not null)
+            try
+            {
+                var rows = new List<(byte c, byte s, ushort id)>();
+                foreach (var kv in System.Linq.Enumerable.ToArray(ws.Inventory))
+                {
+                    if (kv.Key.slot == 0) continue;
+                    if (_seeds ? MogItems.IsSeed(kv.Value) : MogItems.IsCrystal(kv.Value))
+                        rows.Add((kv.Key.container, kv.Key.slot, kv.Value));
+                }
+                rows.Sort((a, b) => a.c != b.c ? a.c - b.c : a.s - b.s);
+                foreach (var (c, s, id) in rows)
+                {
+                    byte cc = c, ss = s; ushort iid = id;
+                    ushort qty = ws.InventoryQty.TryGetValue((c, s), out var q) ? q : (ushort)1;
+                    list.Add(new MenuEntry($"{GameData.ItemName(id)} x{qty}  ({GameData.Container(c)})",
+                        () => { _ctx.MogPlantAdd(_pot, _container, _slot, iid, cc, ss); Manager.Back(); }));
+                }
+            }
+            catch { }
+        if (list.Count == 0) list.Add(new MenuEntry(_seeds ? "(no seeds)" : "(no crystals)").Off());
+        SetEntries(list);
+    }
+}
+
+/// A mannequin's eight pieces. The server dresses one only from Storage and records the Storage slot it
+/// took each piece from in the mannequin's own extra data, byte 10 + piece, which is what this reads.
+public partial class MogMannequinMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly ushort _id; private readonly byte _container, _slot;
+    /// The 0x03B piece order, and the equipment slot each one matches for the fits-this-slot filter.
+    internal static readonly (string name, int equipSlot)[] Pieces =
+    {
+        ("Main", 0), ("Sub", 1), ("Ranged", 2), ("Head", 4),
+        ("Body", 5), ("Hands", 6), ("Legs", 7), ("Feet", 8),
+    };
+    public MogMannequinMenu(MenuContext ctx, ushort id, byte container, byte slot)
+    { _ctx = ctx; _id = id; _container = container; _slot = slot; TitleText = GameData.ItemName(id); }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        byte[]? ex = ws is not null && ws.ItemExtra.TryGetValue((_container, _slot), out var e) ? e : null;
+        var list = new List<MenuEntry>();
+        for (int i = 0; i < Pieces.Length; i++)
+        {
+            int piece = i;
+            byte storageSlot = ex is not null && ex.Length > 10 + i ? ex[10 + i] : (byte)0;
+            ushort worn = storageSlot != 0 && ws is not null && ws.Inventory.TryGetValue((2, storageSlot), out var wid) ? wid : (ushort)0;
+            string shown = worn != 0 ? GameData.ItemName(worn) : "(empty)";
+            list.Add(new MenuEntry($"{Pieces[i].name,-7} {shown}",
+                () => Manager.Open(new MogMannequinPieceMenu(_ctx, _id, _container, _slot, piece))));
+        }
+        list.Add(new MenuEntry("Take everything off",
+            () => { _ctx.MannequinStrip(_container, _slot); Manager.Back(); }));
+        SetEntries(list);
+        SetTitle(GameData.ItemName(_id));
+    }
+}
+
+/// Storage items that fit one mannequin piece. Storage is the only container the server will dress from.
+public partial class MogMannequinPieceMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly ushort _id; private readonly byte _container, _slot; private readonly int _piece;
+    public MogMannequinPieceMenu(MenuContext ctx, ushort id, byte container, byte slot, int piece)
+    { _ctx = ctx; _id = id; _container = container; _slot = slot; _piece = piece;
+      TitleText = MogMannequinMenu.Pieces[piece].name; }
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        int equipSlot = MogMannequinMenu.Pieces[_piece].equipSlot;
+        var list = new List<MenuEntry>
+        {
+            new("(take this piece off)", () => { _ctx.MannequinDress(_container, _slot, (byte)_piece, 0, false); Manager.Back(); }),
+        };
+        if (ws is not null)
+            try
+            {
+                foreach (var kv in System.Linq.Enumerable.ToArray(ws.Inventory))
+                {
+                    if (kv.Key.container != 2 || kv.Key.slot == 0) continue;   // Storage only
+                    if (!GameData.CanEquip(kv.Value, equipSlot)) continue;
+                    byte ss = kv.Key.slot;
+                    list.Add(new MenuEntry(GameData.ItemName(kv.Value),
+                        () => { _ctx.MannequinDress(_container, _slot, (byte)_piece, ss, true); Manager.Back(); }));
+                }
+            }
+            catch { }
+        if (list.Count == 1) list.Add(new MenuEntry("(nothing in Storage fits this piece)").Off());
+        SetEntries(list);
+        SetTitle($"{MogMannequinMenu.Pieces[_piece].name}  ({list.Count - 1})");
+    }
+}
+
+/// What /check told us about another player: their jobs, their linkshell, and every piece they wear.
+/// The server sends it in two packets (the general page and the gear), so this page fills in as they land.
+public partial class CheckMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly string _name;
+    public CheckMenu(MenuContext ctx, string name) { _ctx = ctx; _name = name; TitleText = $"Check {name}"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || ws.InspectId == 0) { list.Add(new MenuEntry("(waiting for the server)").Off()); SetEntries(list); return; }
+        string main = GameData.Job(ws.InspectMainJob), sub = GameData.Job(ws.InspectSubJob);
+        list.Add(new MenuEntry(ws.InspectMainLevel == 0
+            ? "Job: hidden (anonymous)"
+            : $"Job: {main}{ws.InspectMainLevel}" + (ws.InspectSubJob != 0 ? $" / {sub}{ws.InspectSubLevel}" : "")).Off());
+        if (ws.InspectMasterLevel > 0) list.Add(new MenuEntry($"Master level: {ws.InspectMasterLevel}").Off());
+        if (ws.InspectLinkshell.Length > 0) list.Add(new MenuEntry($"Linkshell: {ws.InspectLinkshell}").Off());
+        list.Add(new MenuEntry("- equipment -").Off());
+        for (byte slot = 0; slot < 16; slot++)
+            if (ws.InspectGear.TryGetValue(slot, out var item))
+                list.Add(new MenuEntry($"{GameData.SlotName[slot],-7} {GameData.ItemName(item)}").Off());
+        if (ws.InspectGear.Count == 0) list.Add(new MenuEntry("  (nothing visible)").Off());
+        SetEntries(list);
+        SetTitle($"Check {_name}");
+    }
+}
+
+/// Walking into a Mog House door asks where to go, as retail does. "The area you came in from" always
+/// works; the server also offers the floor change and the Mog Garden when they are unlocked.
+public partial class MogExitMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly string _town;
+    public MogExitMenu(MenuContext ctx, string town) { _ctx = ctx; _town = town; TitleText = "Leave the Mog House?"; }
+    protected override void Populate() => SetEntries(new[]
+    {
+        new MenuEntry($"Exit to {_town}", () => { _ctx.MogExit(0); Manager.CloseAll(); }),
+        new MenuEntry("Mog Garden", () => { _ctx.MogExit(127); Manager.CloseAll(); },
+            "Needs the Mog Garden unlocked; the server ignores the request otherwise."),
+        new MenuEntry("Stay", () => Manager.CloseAll()),
+    });
+}
+
+/// <summary>
+/// An NPC's question, labelled the way the event script labels it: the dialog entry's first line is the
+/// prompt, the rest are the options. Picking one answers with its index; backing out answers with -1,
+/// which the event reads as a cancel. Options the script masked off stay listed but cannot be picked, so
+/// every index still means what the script expects.
+/// </summary>
+public partial class EventMenu : MenuPanel
+{
+    private readonly string[] _options;
+    private readonly int _mask;
+    private readonly System.Action<int> _answer;
+    private bool _answered;
+
+    public EventMenu(string prompt, string[] options, int mask, System.Action<int> answer)
+    {
+        TitleText = prompt;
+        _options = options;
+        _mask = mask;
+        _answer = answer;
+    }
+
+    protected override void Populate()
+    {
+        var rows = new MenuEntry[_options.Length];
+        for (int i = 0; i < _options.Length; i++)
+        {
+            int n = i;
+            rows[i] = new MenuEntry(_options[i], () => Answer(n));
+            if (i < 31 && (_mask & (1 << i)) != 0) rows[i].Off();
+        }
+        SetEntries(rows);
+    }
+
+    private void Answer(int n)
+    {
+        if (_answered) return;
+        _answered = true;
+        Manager.Back();
+        _answer(n);
+    }
+
+    public override void OnBack() => Answer(-1);
+}
+
+/// Handing items to an NPC, as a quest turn-in: pick up to eight stacks (Enter on a stack adds one more of
+/// it, up to what you hold; on an offered row it takes one back), and gil if the NPC wants it, then hand
+/// them over in one 0x036. Gil travels as inventory slot 0 with the amount as its quantity.
+public partial class NpcTradeMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly string _npc;
+    private readonly List<(byte Slot, ushort Item, uint Qty)> _offer;
+    private uint _gil;
+    public NpcTradeMenu(MenuContext ctx, string npc) : this(ctx, npc, new(), 0) { }
+    private NpcTradeMenu(MenuContext ctx, string npc, List<(byte, ushort, uint)> offer, uint gil)
+    { _ctx = ctx; _npc = npc; _offer = offer; _gil = gil; TitleText = $"Give to {npc}"; }
+    protected override bool UseDetail => true;
+
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        for (int i = 0; i < _offer.Count; i++)
+        {
+            int k = i;
+            var o = _offer[i];
+            list.Add(new MenuEntry($"> {GameData.ItemName(o.Item)}  x{o.Qty}", () => Take(k), "Offered. Enter takes one back."));
+        }
+        list.Add(new MenuEntry(_gil > 0 ? $"> {_gil:N0} gil" : $"Gil...  (have {ws?.Gil ?? 0:N0})", () =>
+        {
+            // The amount is typed in the chat box, which needs the menus closed; the offer comes back with it.
+            var mgr = Manager;
+            mgr.CloseAll();
+            _ctx.CaptureNextLine("How much gil? (0 for none)", text =>
+            {
+                uint have = _ctx.State()?.Gil ?? 0;
+                uint amount = uint.TryParse(text.Trim().Replace(",", ""), out var g) ? System.Math.Min(g, have) : _gil;
+                mgr.Open(new NpcTradeMenu(_ctx, _npc, _offer, amount));
+            });
+        }, "Gil to hand over with the items. Enter, then type the amount."));
+        int count = _offer.Count + (_gil > 0 ? 1 : 0);
+        list.Add(count > 0
+            ? new MenuEntry($"Hand over {count} item{(count == 1 ? "" : "s")}", () =>
+            {
+                var items = new List<(byte Slot, uint Qty)>();
+                if (_gil > 0) items.Add((0, _gil));
+                items.AddRange(_offer.Select(o => (o.Slot, o.Qty)));
+                _ctx.TradeNpc(items);
+                Manager.CloseAll();
+            })
+            : new MenuEntry("Hand over  (pick items below)").Off());
+        if (ws is not null)
+            try
+            {
+                foreach (var kv in ws.Inventory.OrderBy(kv => kv.Key.slot))
+                {
+                    if (kv.Key.container != 0 || kv.Value == 0 || kv.Key.slot == 0) continue;
+                    ushort id = kv.Value; byte slot = kv.Key.slot;
+                    uint have = ws.InventoryQty.TryGetValue(kv.Key, out var q) ? (uint)q : 1;
+                    int at = _offer.FindIndex(o => o.Slot == slot);
+                    uint offered = at >= 0 ? _offer[at].Qty : 0;
+                    var row = new MenuEntry(have > 1 ? $"{GameData.ItemName(id)}  x{have}" : GameData.ItemName(id),
+                        () => Add(slot, id, have), $"[b]{GameData.ItemName(id)}[/b]\n[color=#aaa]have {have}, offered {offered}[/color]");
+                    if (offered >= have || (at < 0 && _offer.Count >= 8)) row.Off();
+                    list.Add(row);
+                }
+            }
+            catch { }
+        SetEntries(list);
+        SetTitle($"Give to {_npc}  ({_offer.Count}/8)");
+    }
+
+    private void Add(byte slot, ushort item, uint have)
+    {
+        int at = _offer.FindIndex(o => o.Slot == slot);
+        if (at >= 0) { if (_offer[at].Qty < have) _offer[at] = _offer[at] with { Qty = _offer[at].Qty + 1 }; }
+        else if (_offer.Count < 8) _offer.Add((slot, item, 1));
+        Populate();
+    }
+
+    private void Take(int k)
+    {
+        if (_offer[k].Qty > 1) _offer[k] = _offer[k] with { Qty = _offer[k].Qty - 1 };
+        else _offer.RemoveAt(k);
+        Populate();
+    }
+}
+
+/// PUP's Automaton page: head, frame, the twelve attachment slots, then HP/MP, skills and stats, as the
+/// server last sent them (0x044). Enter on the head or frame lists the owned ones to swap in; on an empty
+/// attachment slot it lists the owned attachments not yet attached; on an attachment it removes it (0x102).
+public partial class AutomatonMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public AutomatonMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Automaton"; }
+    protected override bool LiveRefresh => true;
+
+    protected override void Populate()
+    {
+        var list = new List<MenuEntry>();
+        if (_ctx.State()?.Automaton is not { } a)
+        {
+            list.Add(new MenuEntry("(the server has not sent the automaton yet)").Off());
+            SetEntries(list);
+            return;
+        }
+        string Part(int item, int id) => id == 0 ? "(none)" : GameData.ItemName((ushort)item);
+        list.Add(new MenuEntry($"Name: {a.Name}").Off());
+        list.Add(new MenuEntry($"Head: {Part(0x2000 + a.Head, a.Head)}", () => Manager.Open(new AutomatonPartMenu(_ctx, 0))));
+        list.Add(new MenuEntry($"Frame: {Part(0x2000 + a.Frame, a.Frame)}", () => Manager.Open(new AutomatonPartMenu(_ctx, 1))));
+        for (int i = 0; i < 12; i++)
+        {
+            int slot = i + 2; byte cur = a.Attachments[i];
+            list.Add(cur == 0
+                ? new MenuEntry($"Attachment {i + 1}: (none)", () => Manager.Open(new AutomatonPartMenu(_ctx, slot)))
+                : new MenuEntry($"Attachment {i + 1}: {Part(0x2100 + cur, cur)}", () => _ctx.SetAutomatonPart(slot, cur, false), "Enter removes it."));
+        }
+        list.Add(new MenuEntry($"HP {a.Hp}/{a.MaxHp}   MP {a.Mp}/{a.MaxMp}").Off());
+        list.Add(new MenuEntry($"Melee {a.Skills[0]}/{a.Skills[1]}   Ranged {a.Skills[2]}/{a.Skills[3]}   Magic {a.Skills[4]}/{a.Skills[5]}").Off());
+        string[] stat = { "STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR" };
+        for (int i = 0; i < 7; i++)
+        {
+            int bonus = a.Stats[2 * i + 1];
+            list.Add(new MenuEntry($"{stat[i]} {a.Stats[2 * i]}{(bonus != 0 ? $" +{bonus}" : "")}").Off());
+        }
+        SetEntries(list);
+        SetTitle(a.Name.Length > 0 ? $"Automaton: {a.Name}" : "Automaton");
+    }
+}
+
+/// Blue Magic > Set Spells: the twenty slots as the server last sent them (0x044), each a spell id minus 512.
+/// Enter on a set spell removes it; on an empty slot it lists the known blue magic to set there (0x102).
+public partial class BluSetSpellsMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    public BluSetSpellsMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Set Spells"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var set = _ctx.State()?.BluSetSpells ?? System.Array.Empty<byte>();
+        var list = new List<MenuEntry>();
+        if (set.Length == 0) list.Add(new MenuEntry("(the server has not sent the set spells yet)").Off());
+        for (int i = 0; i < set.Length; i++)
+        {
+            ushort id = (ushort)(512 + set[i]);
+            string name = set[i] == 0 ? "(empty)" : GameData.Spells.TryGetValue(id, out var n) ? n : $"spell #{id}";
+            int slot = i; byte cur = set[i];
+            list.Add(cur == 0
+                ? new MenuEntry($"{i + 1}. {name}", () => Manager.Open(new BluSpellPickMenu(_ctx, slot)))
+                : new MenuEntry($"{i + 1}. {name}", () => _ctx.SetBluSpell(slot, cur, false), "Enter removes it."));
+        }
+        SetEntries(list);
+        var ws = _ctx.State();
+        SetTitle(ws is null ? $"Set Spells ({set.Count(b => b != 0)}/20)"
+                            : $"Set Spells ({set.Count(b => b != 0)}/20, points {PointsUsed(set)}/{PointsMax(ws)})");
+    }
+
+    /// The set points the spells in the slots cost together.
+    public static int PointsUsed(byte[] set)
+        => set.Where(b => b != 0).Sum(b => GameData.BluePoints.TryGetValue((ushort)(512 + b), out var p) ? p : 0);
+
+    /// The points a character has to spend, as the server counts them (blueutils GetTotalBlueMagicPoints): 10, and 5
+    /// more every ten levels to 55, at the BLU level (main job, else support job); from 75 the Assimilation merit
+    /// (3014) adds its level, and from 99 the Blue Magic Point Bonus job points (513) add theirs.
+    public static int PointsMax(XiHeadless.Game.WorldState ws)
+    {
+        const byte Blu = 16;
+        int level = ws.MainJob == Blu ? ws.MainJobLevel : ws.SubJob == Blu ? ws.SubJobLevel : 0;
+        if (level == 0) return 0;
+        int points = System.Math.Clamp((level - 1) / 10 * 5 + 10, 0, 55);
+        if (level >= 75 && ws.Merits.TryGetValue(3014, out var m)) points += m.count;
+        if (level >= 99 && ws.JobPoints.TryGetValue(513, out var jp)) points += jp.level;
+        return points;
+    }
+}
+
+/// The blue magic the character knows that is not already set, to put in one empty slot.
+public partial class BluSpellPickMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly int _slot;
+    public BluSpellPickMenu(MenuContext ctx, int slot) { _ctx = ctx; _slot = slot; TitleText = $"Set in slot {slot + 1}"; }
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is not null)
+            foreach (ushort id in MagicMenu.KnownIn(ws, 3).OrderBy(x => x))
+            {
+                if (id < 512 || id > 767 || ws.BluSetSpells.Contains((byte)(id - 512))) continue;
+                byte v = (byte)(id - 512);
+                // Its cost, and greyed out when it does not fit in the points left (the server refuses it then).
+                int cost = GameData.BluePoints.TryGetValue(id, out var c) ? c : 0;
+                var e = new MenuEntry($"{GameData.Spells[id]}   {cost} pt", () => { _ctx.SetBluSpell(_slot, v, true); Manager.Back(); });
+                if (BluSetSpellsMenu.PointsUsed(ws.BluSetSpells) + cost > BluSetSpellsMenu.PointsMax(ws)) e.Off();
+                list.Add(e);
+            }
+        if (list.Count == 0) list.Add(new MenuEntry("(no other blue magic known)").Off());
+        SetEntries(list);
+    }
+}
+
+/// The owned automaton parts that can go in one slot: heads (slot 0), frames (slot 1), or attachments not
+/// already attached (slots 2-13).
+public partial class AutomatonPartMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly int _slot;
+    public AutomatonPartMenu(MenuContext ctx, int slot)
+    { _ctx = ctx; _slot = slot; TitleText = slot == 0 ? "Head" : slot == 1 ? "Frame" : $"Attachment {slot - 1}"; }
+    protected override void Populate()
+    {
+        var list = new List<MenuEntry>();
+        if (_ctx.State()?.Automaton is { } a)
+        {
+            void Add(int id, int item)
+            {
+                byte part = (byte)id;
+                list.Add(new MenuEntry(GameData.ItemName((ushort)item), () => { _ctx.SetAutomatonPart(_slot, part, true); Manager.Back(); }));
+            }
+            if (_slot == 0)
+            {
+                for (int bit = 1; bit < 16; bit++)
+                    if ((a.UnlockedHeads & (1u << bit)) != 0 && bit != a.Head) Add(bit, 0x2000 + bit);
+            }
+            else if (_slot == 1)
+            {
+                for (int bit = 0; bit < 16; bit++)
+                    if ((a.UnlockedFrames & (1u << bit)) != 0 && 0x20 + bit != a.Frame) Add(0x20 + bit, 0x2020 + bit);
+            }
+            else
+                for (int id = 1; id < 256; id++)
+                    if (a.OwnsAttachment(id) && !a.Attachments.Contains((byte)id)) Add(id, 0x2100 + id);
+        }
+        if (list.Count == 0) list.Add(new MenuEntry("(nothing else owned for this slot)").Off());
+        SetEntries(list);
+    }
+}
+
+/// Status > Unity: our unity, its rank and our accolades (0x061), Unity chat on or off (0x118), and the
+/// standings of all eleven unities this week and last (0x116, answered with 0x063 type 7).
+public partial class UnityMenu : MenuPanel
+{
+    public static readonly string[] Leaders =
+    {
+        "Pieuje", "Ayame", "Invincible Shield", "Apururu", "Maat", "Aldo",
+        "Jakoh Wahcondalo", "Naja Salaheem", "Flaviria", "Yoran-Oran", "Sylvie",
+    };
+    private readonly MenuContext _ctx;
+    private static bool _chatOn = true;   // the server does not report it; what we last asked for
+    public UnityMenu(MenuContext ctx) { _ctx = ctx; TitleText = "Unity"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || ws.UnityLeader is 0 or > 11)
+            list.Add(new MenuEntry("(not in a unity)").Off());
+        else
+        {
+            list.Add(new MenuEntry($"Unity: {Leaders[ws.UnityLeader - 1]}").Off());
+            list.Add(new MenuEntry($"Unity rank: {ws.UnityRank}").Off());
+            list.Add(new MenuEntry($"Accolades: {ws.UnityAccolades:N0}").Off());
+            list.Add(new MenuEntry(_chatOn ? "Unity chat: on  (Enter to leave)" : "Unity chat: off  (Enter to join)",
+                () => { _chatOn = !_chatOn; _ctx.UnityChat(_chatOn); Populate(); }));
+        }
+        list.Add(new MenuEntry("Standings, this week", () => { _ctx.RequestUnityMenu(); Manager.Open(new UnityStandingsMenu(_ctx, 1)); }));
+        list.Add(new MenuEntry("Standings, last week", () => { _ctx.RequestUnityMenu(); Manager.Open(new UnityStandingsMenu(_ctx, 0)); }));
+        SetEntries(list);
+    }
+}
+
+/// The eleven unities ranked by points for one week, with their contributing members.
+public partial class UnityStandingsMenu : MenuPanel
+{
+    private readonly MenuContext _ctx;
+    private readonly int _week;
+    public UnityStandingsMenu(MenuContext ctx, int week) { _ctx = ctx; _week = week; TitleText = week == 1 ? "This week" : "Last week"; }
+    protected override bool LiveRefresh => true;
+    protected override void Populate()
+    {
+        var ws = _ctx.State();
+        var list = new List<MenuEntry>();
+        if (ws is null || ws.UnityRankingSeq == 0) list.Add(new MenuEntry("(waiting for the server)").Off());
+        else
+        {
+            var pts = ws.UnityPoints[_week];
+            var mem = ws.UnityMembers[_week];
+            int place = 1;
+            foreach (int i in Enumerable.Range(0, 11).OrderByDescending(i => pts[i]))
+                list.Add(new MenuEntry($"{place++}. {UnityMenu.Leaders[i]}: {pts[i]:N0} point{(pts[i] == 1 ? "" : "s")}, {mem[i]:N0} member{(mem[i] == 1 ? "" : "s")}").Off());
+        }
+        SetEntries(list);
     }
 }

@@ -1,6 +1,9 @@
 # plugins/
 
-Drop **Ashita v4 addons/plugins** here. Ashita Lua addons run against the `AshitaCore` API
-in the embedded LuaJIT runtime. (Native Ashita plugins are out of scope for now.)
+Drop **Ashita v4 addons** here (one folder per addon, e.g. `plugins/timestamp/timestamp.lua`). They run
+unmodified in the embedded LuaJIT runtime against the `ashita.*` and `AshitaCore` API. Native Ashita
+plugins (DLLs) are out of scope.
 
-Loaded at runtime by the addon loader. Windower Lua addons go in `../addons/`.
+Ashita's own Lua libs (common, settings, chat and the rest) go in `plugins/libs/`, the same place an
+Ashita install keeps them under `addons/libs`. Copy them from your Ashita install; they are GPL and not
+shipped in this repo. Windower addons go in `../addons/`.

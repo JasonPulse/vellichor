@@ -78,10 +78,13 @@ end
 
 return setmetatable(resources, {
     __index = function(_, k)
-        -- An addon may ask for a table we do not have. Return an empty wrapped table rather than nil, so a
-        -- chained query degrades to no results instead of erroring on a nil index.
-        local empty = resources.wrap({}, {})
-        rawset(resources, k, empty)
-        return empty
+        -- A table the host does not build loads from the user's Windower res folder when it has that file
+        -- (res.key_items, res.zones, ...). Otherwise an empty wrapped table rather than nil, so a chained query
+        -- degrades to no results instead of erroring on a nil index.
+        local rows = type(k) == 'string' and __vellichor_res_load and __vellichor_res_load(k)
+        local tbl = rows and resources.autowrap(rows) or resources.wrap({}, {})
+        rawset(resources, k, tbl)
+        if rows and type(res) == 'table' then rawset(res, k, tbl) end
+        return tbl
     end,
 })

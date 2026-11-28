@@ -95,10 +95,11 @@ local function rdbits(s, bitpos, bits)
     return v
 end
 
---- Unpack values from `s` starting at 1-based byte `pos` (default 1). Returns the next read position
---- followed by the values, which is lpack's calling convention.
-function pack.unpack(s, fmt, pos)
-    local bitpos = ((pos or 1) - 1) * 8
+--- Unpack values from `s` starting at 1-based byte `pos` (default 1) and 1-based `bit` within it. Returns
+--- the next read position followed by the values (lpack's convention, for pack.unpack called directly; the
+--- string method below returns the values only, as Windower's does).
+function pack.unpack(s, fmt, pos, bit)
+    local bitpos = ((pos or 1) - 1) * 8 + ((bit or 1) - 1)
     local out = {}
     for _, op in ipairs(parse(fmt)) do
         local c, n = op.code, op.n
@@ -212,12 +213,15 @@ local meta = getmetatable('') or {}
 local index = meta.__index
 if type(index) == 'table' then
     index.pack = function(fmt, ...) return pack.pack(fmt, ...) end
-    index.unpack = function(s, fmt, pos)
-        -- Callers write data:unpack(fmt); lpack returns the position first, then the values.
-        return pack.unpack(s, fmt, pos)
+    -- Windower's form: data:unpack(fmt, byte, bit) returns the VALUES only (byte 1-based, bit 1-based within
+    -- it). Every addon reads packets this way (GearSwap's data:unpack('z', 0x85) is the player's name,
+    -- battlemod's original:unpack('H', 0x0D) an item id); returning lpack's next position first handed
+    -- them that position instead (GearSwap took 145 for the name).
+    index.unpack = function(s, fmt, pos, bit)
+        return select(2, pack.unpack(s, fmt, pos, bit))
     end
 end
 string.pack = function(fmt, ...) return pack.pack(fmt, ...) end
-string.unpack = function(s, fmt, pos) return pack.unpack(s, fmt, pos) end
+string.unpack = function(s, fmt, pos, bit) return select(2, pack.unpack(s, fmt, pos, bit)) end
 
 return pack

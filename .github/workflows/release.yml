@@ -92,6 +92,18 @@ jobs:
         run: |
           mkdir -p "$(dirname "${{ matrix.out }}")"
           godot --headless --export-release "${{ matrix.preset }}" "${{ matrix.out }}"
+      # The patched LuaJIT cannot load out of the .pck, so it ships beside the executable, which is where
+      # LuaState looks first in an exported build.
+      - name: Bundle LuaJIT (windows)
+        if: matrix.name == 'windows'
+        run: cp native/win-x64/lua51.dll build/windows/
+      - name: Bundle LuaJIT (macos)
+        if: matrix.name == 'macos'
+        run: |
+          cd build/macos
+          unzip -q Vellichor.zip && rm Vellichor.zip
+          cp ../../native/osx/libluajit.dylib Vellichor.app/Contents/MacOS/
+          zip -qry Vellichor.zip Vellichor.app && rm -rf Vellichor.app
       - name: Package
         run: |
           cd "$(dirname "${{ matrix.out }}")"

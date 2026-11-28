@@ -5,7 +5,9 @@ public sealed record MzbInstance(
     string Id,                 // 16-byte MMB model id (matches MmbModel.MmbId)
     float PosX, float PosY, float PosZ,
     float RotX, float RotY, float RotZ,   // radians, applied X then Y then Z
-    float ScaleX, float ScaleY, float ScaleZ);
+    float ScaleX, float ScaleY, float ScaleZ,
+    string Element = "");      // 4 characters @0x34 on moving parts (doors, lifts): the zone element, and the
+                               // name of the entity that drives it ("_6ui"); empty on fixed scenery
 
 /// <summary>
 /// Decodes the MZB object-placement list. Layout (docs/dat-format.md §... / galkareeve
@@ -27,8 +29,17 @@ public static class MzbDecoder
                 Bin.Name(payload, off, 16),
                 Bin.F32(payload, off + 0x10), Bin.F32(payload, off + 0x14), Bin.F32(payload, off + 0x18),
                 Bin.F32(payload, off + 0x1C), Bin.F32(payload, off + 0x20), Bin.F32(payload, off + 0x24),
-                Bin.F32(payload, off + 0x28), Bin.F32(payload, off + 0x2C), Bin.F32(payload, off + 0x30)));
+                Bin.F32(payload, off + 0x28), Bin.F32(payload, off + 0x2C), Bin.F32(payload, off + 0x30),
+                ElementName(payload, off + 0x34)));
         }
         return list;
+    }
+
+    /// The element name at 0x34, or "" where those bytes are the float 0 (or anything not printable): a
+    /// door's "_6ui" is four ASCII characters, scenery holds zeros there.
+    private static string ElementName(byte[] p, int at)
+    {
+        for (int k = 0; k < 4; k++) if (p[at + k] is < 0x21 or > 0x7E) return "";
+        return System.Text.Encoding.ASCII.GetString(p, at, 4);
     }
 }

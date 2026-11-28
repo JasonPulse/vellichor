@@ -131,10 +131,13 @@ public sealed class EntityBridge
         p[4] = mode;
         text.CopyTo(p, 6);
         _conn.Enqueue(p);
+        // The server does not send our own line back; retail prints it locally in the "own" mode.
+        _conn.State.AddChat(ChatModes.FromChannel(mode, own: true), _conn.State.MyName ?? "", msg, _conn.State.NowMs);
     }
 
-    /// Send a tell to a named player (0x0B6 GP_CLI_COMMAND_MESSAGE_NAME): hdr(4) unused@4-5, sName[15]@6,
-    /// Mes[128]@21 (null-terminated). Plain ASCII (no auto-translate tokens).
+    /// Send a tell to a named player (0x0B6 GP_CLI_COMMAND_CHAT_NAME): hdr(4) unknown00@4 (must be 3, the
+    /// tell kind), unknown01@5 (must be 0), sName[15]@6, Mes[128]@21 (null-terminated). Plain ASCII (no
+    /// auto-translate tokens). With byte 4 left 0 the server dropped the tell ("unknown00 not 3").
     public void SendTell(string name, string msg)
     {
         if (_conn is null || string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(msg)) return;
@@ -142,17 +145,30 @@ public sealed class EntityBridge
         var text = System.Text.Encoding.ASCII.GetBytes(msg);
         var p = new byte[(21 + text.Length + 1 + 3) & ~3];
         SubPacket.WriteHeader(p, 0x0B6);
+        p[4] = 3;
         System.Array.Copy(nm, 0, p, 6, System.Math.Min(nm.Length, 15));
         text.CopyTo(p, 21);
         _conn.Enqueue(p);
+        // Retail shows a sent tell as ">>Name : message" (ChatModes.Format).
+        _conn.State.AddChat(ChatModes.OwnTell, name, msg, _conn.State.NowMs);
     }
 
     // Action categories for the 0x01A action packet (server resolves the target by its ActIndex).
     public const ushort ActTalk = 0x00, ActEngage = 0x02, ActCastMagic = 0x03, ActDisengage = 0x04, ActWeaponskill = 0x07, ActJobAbility = 0x09, ActShoot = 0x10;
+    /// Chocobo digging (needs a chocobo mount and Gysahl Greens) and "ready": the server re-sends the spawns
+    /// of every NPC and monster around us (0x01a_action.cpp SendResRdy, requestedInfoSync).
+    public const ushort ActChocoboDig = 0x11, ActResRdy = 0x14;
+
+    /// Dig with the chocobo we are riding.
+    public void ChocoboDig() { if (_conn?.State is { } s) SendAction(ActChocoboDig, s.MyId, s.MyIndex); }
+
+    /// Ask for every NPC and monster spawn around us again (after a zone load, or when entities went missing).
+    public void ReadyForEntities() { if (_conn?.State is { } s) SendAction(ActResRdy, s.MyId, s.MyIndex); }
 
     /// Interact with / talk to an NPC (0x01A category Talk). The server replies with an event (0x032) which
     /// sets WorldState.EventActive; call EndEvent to release it.
     public void TalkTo(uint npcId, ushort npcIndex) => SendAction(ActTalk, npcId, npcIndex);
+
 
     /// End / release the current NPC event or cutscene (0x05B GP_CLI_COMMAND_EVENTEND):
     /// hdr(4) UniqueNo@4 EndPara@8 ActIndex@12 Mode@14 EventNum@16 EventPara@18.
@@ -172,6 +188,135 @@ public sealed class EntityBridge
     {
         if (_conn is null) return;
         _conn.Enqueue(BuildEventEnd(npcId, npcIndex, eventId, mode, endPara));
+    }
+
+    /// An event's mid-event update carrying a position (0x05C GP_CLI_COMMAND_EVENTENDXZY): the server runs
+    /// onEventUpdate and, when the script says so, puts the player there. Layout from the server's struct:
+    /// x@4, y@8, z@12 (floats, y vertical), UniqueNo@16, EndPara@20, EventNum@24, EventPara@26 (the event
+    /// id, as in 0x05B), ActIndex@28, Mode@30, dir@31.
+    public void EventUpdateAt(uint npcId, ushort npcIndex, ushort eventId, uint endPara, float x, float y, float z, sbyte dir)
+    {
+        if (_conn is null) return;
+        var p = new byte[32];
+        SubPacket.WriteHeader(p, 0x05C);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(4), x);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(8), y);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(12), z);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(16), npcId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(20), endPara);
+        // EventNum is the zone, as in 0x05B; EventPara the event id. Mode must be 1 (the server's validator
+        // drops anything else with "Mode not 1", which left the event hanging until logout).
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(24), _conn.State.ZoneId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(26), eventId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(28), npcIndex);
+        p[30] = 1;
+        p[31] = unchecked((byte)dir);
+        _conn.Enqueue(p);
+    }
+
+    /// Text the player typed for an event (0x060 GP_CLI_COMMAND_PASSWARDS): UniqueNo@4, ActIndex@8, then 16
+    /// bytes of text @12. The server hands it to the script's onEventUpdate as a string.
+    public void EventText(uint npcId, ushort npcIndex, string text)
+    {
+        if (_conn is null) return;
+        var p = new byte[28];
+        SubPacket.WriteHeader(p, 0x060);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), npcId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(8), npcIndex);
+        var bytes = System.Text.Encoding.ASCII.GetBytes(text);
+        System.Array.Copy(bytes, 0, p, 12, System.Math.Min(bytes.Length, 15));
+        _conn.Enqueue(p);
+    }
+
+    /// Set or remove one Blue Magic spell (0x102 GP_CLI_COMMAND_EXTENDED_JOB, blu_data_t): SpellId@4 is the
+    /// spell to add (id minus 512) or 0 to remove, JobIndex@8 = 16, SupportJobFlg@9, then Spells[20]@12 with
+    /// only the slot in question non-zero, holding the spell being added or removed (0x102_extended_job.cpp).
+    public void SetBluSpell(int slot, byte spell, bool add, bool asSupportJob)
+    {
+        if (_conn is null || slot is < 0 or > 19 || spell == 0) return;
+        var p = new byte[164];
+        SubPacket.WriteHeader(p, 0x102);
+        p[4] = add ? spell : (byte)0;
+        p[8] = 16;
+        p[9] = asSupportJob ? (byte)1 : (byte)0;
+        p[12 + slot] = spell;
+        _conn.Enqueue(p);
+    }
+
+    /// Change the automaton (0x102 EXTENDED_JOB, pup_data_t): ItemId@4 non-zero to set (0 removes), JobIndex@8
+    /// = 18, SupportJobFlg@9, Slots[14]@12 with only the slot in question non-zero: 0 the head, 1 the frame,
+    /// 2..13 the attachments (0x102_extended_job.cpp). The part id goes in both ItemId and the slot.
+    public void SetAutomatonPart(int slot, byte part, bool add, bool asSupportJob)
+    {
+        if (_conn is null || slot is < 0 or > 13 || part == 0) return;
+        var p = new byte[164];
+        SubPacket.WriteHeader(p, 0x102);
+        p[4] = add ? part : (byte)0;
+        p[8] = 18;
+        p[9] = asSupportJob ? (byte)1 : (byte)0;
+        p[12 + slot] = part;
+        _conn.Enqueue(p);
+    }
+
+    /// Ask for the Unity standings (0x116 GP_CLI_COMMAND_UNITY_MENU, Kind u32@4: 0 or 1). The server answers
+    /// with 0x110 and the 0x063 type 7 totals.
+    public void RequestUnityMenu(uint kind = 0)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x116);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), kind);
+        _conn.Enqueue(p);
+    }
+
+    /// Join or leave Unity chat (0x118 GP_CLI_COMMAND_UNITY_TOGGLE, Mode@4: 1 active, 0 inactive).
+    public void UnityChat(bool active)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x118);
+        p[4] = active ? (byte)1 : (byte)0;
+        _conn.Enqueue(p);
+    }
+
+    /// Change a party, alliance or linkshell role (0x077 GP_CLI_COMMAND_GROUP_CHANGE2): sName[16]@4, Kind@20
+    /// (0 party, 1 linkshell 1, 2 linkshell 2, 5 alliance), ChangeKind@21 (0 party leader, 1 alliance leader,
+    /// 2 pearl to sack, 3 sack to pearl, 4 quartermaster, 5 lottery, 6 level sync on, 7 level sync off).
+    /// The server checks we lead the party or alliance, or hold the linkshell rank (0x077_group_change2.cpp).
+    public void GroupChange(string name, byte kind, byte changeKind)
+    {
+        if (_conn is null) return;
+        var p = new byte[24];
+        SubPacket.WriteHeader(p, 0x077);
+        var nm = System.Text.Encoding.ASCII.GetBytes(name ?? "");
+        System.Array.Copy(nm, 0, p, 4, System.Math.Min(nm.Length, 15));
+        p[20] = kind;
+        p[21] = changeKind;
+        _conn.Enqueue(p);
+    }
+
+    /// /vol (0x01E GP_CLI_COMMAND_GM): the text, up to 115 bytes, padded to whole words; the server hands it
+    /// to the onPlayerVolunteer hook (0x01e_gm.cpp), which takes its length from the packet size.
+    public void Volunteer(string text)
+    {
+        if (_conn is null) return;
+        var bytes = System.Text.Encoding.ASCII.GetBytes(text ?? "");
+        int n = System.Math.Min(bytes.Length, 114);
+        var p = new byte[(4 + n + 1 + 3) & ~3];
+        SubPacket.WriteHeader(p, 0x01E);
+        System.Array.Copy(bytes, 0, p, 4, n);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask the server to resend an entity we hold no proper data for (0x016 GP_CLI_COMMAND_CHARREQ, ActIndex
+    /// u16@4): it answers with a full spawn update for that player, NPC or monster.
+    public void RequestEntity(ushort actIndex)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x016);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), actIndex);
+        _conn.Enqueue(p);
     }
 
     /// The 0x05B bytes, split out so the field placement can be checked offline against the server's layout
@@ -318,6 +463,29 @@ public sealed class EntityBridge
     /// /check (con) the target: 0x0DD hdr(4) mobId@4 mobIndex@8 kind@12=0. The server replies with a 0x029
     /// carrying the mob's level + difficulty, which PacketParsers records into WorldState.ConMobLevel/ConDifficulty
     /// (it only captures a reply while ConTargetId is set + ConDifficulty<0, so the caller arms those first).
+    /// Ask to cross a zone line: 0x05E GP_CLI_COMMAND_MAPRECT, hdr(4) RectID@4 x@8 y@12 z@16 ActIndex@20
+    /// MyRoomExitBit@22 MyRoomExitMode@23, 24 bytes. The same layout XiHeadless's Capabilities/Zoning.cs
+    /// sends and its Diagnostics encode check proves. The server ignores the position; it moves us to the
+    /// line's destination and follows with 0x00B, which MapConnection.DoZoneChange already handles.
+    /// Leaving a Mog House is the same packet with the server's fixed rect "zmrq" and the two exit bytes
+    /// filled: exitMode 0 returns to the area you came in from, 1-4 pick another area of the nation (gated
+    /// on the Mog House quests), 125/126 change floor, 127 the Mog Garden; exitBit names the nation.
+    public void RequestZoneLine(uint rectId, float x, float y, float z, byte exitBit = 0, byte exitMode = 0)
+    {
+        if (_conn is null || rectId == 0) return;
+        var p = new byte[24];
+        SubPacket.WriteHeader(p, 0x05E);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), rectId);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(8), x);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(12), y);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(16), z);
+        p[22] = exitBit; p[23] = exitMode;
+        _conn.Enqueue(p);
+    }
+
+    /// The server's rect id for a Mog House exit (0x05e_maprect.cpp mogHouseZoneLine), "zmrq".
+    public const uint MogHouseExitRect = 1903324538;
+
     public void SendCheck(uint targetId, uint targetIndex)
     {
         if (_conn is null || targetId == 0) return;
@@ -336,14 +504,13 @@ public sealed class EntityBridge
     {
         var st = State;
         if (_conn is null || st is null || itemId == 0) return;
-        byte container = 0, slot = 0; bool found = false;
-        try { foreach (var kv in st.Inventory) if (kv.Value == itemId) { container = kv.Key.container; slot = kv.Key.slot; found = true; break; } }
-        catch { return; }
-        if (!found) return;
+        if (st.FindItem(itemId) is not var (container, slot)) return;
         var p = new byte[20];
         SubPacket.WriteHeader(p, 0x037);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), st.MyId);      // UniqueNo (self)
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(8), itemId);       // ItemNum
+        // ItemNum@8 stays 0: the server finds the item by container and slot, and its validator drops any 0x037
+        // whose ItemNum is not 0 ("ItemNum not 0", c2s/0x037_item_use.cpp). Sending the item id there made every
+        // item use vanish without a word.
         System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(12), st.MyIndex);  // ActIndex (self)
         p[14] = slot;                                                                              // inventory slot
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(16), container);   // container
@@ -405,6 +572,321 @@ public sealed class EntityBridge
         var p = new byte[8];
         SubPacket.WriteHeader(p, 0x06F);
         p[4] = 0; // PartyKind.Party
+        _conn.Enqueue(p);
+    }
+
+    /// Dissolve the party (kind 0) or alliance (kind 5) you lead (0x070 GP_CLI_COMMAND_GROUP_BREAKUP): Kind@4.
+    /// Disbanding a party also releases its trusts.
+    public void DisbandParty(byte kind = 0)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x070);
+        p[4] = kind;
+        _conn.Enqueue(p);
+    }
+
+    /// Remove a member by name (0x071 GP_CLI_COMMAND_GROUP_STRIKE): UniqueNo@4 and ActIndex@8 must be zero,
+    /// Kind@10 (0 party, 1 and 2 linkshells, 5 alliance), sName@12 (15 bytes). The server looks the victim
+    /// up by name and only finds players, so a trust cannot be kicked this way.
+    public void KickMember(string name, byte kind = 0)
+    {
+        if (_conn is null || string.IsNullOrWhiteSpace(name)) return;
+        var p = new byte[28];
+        SubPacket.WriteHeader(p, 0x071);
+        p[10] = kind;
+        var nm = System.Text.Encoding.ASCII.GetBytes(name.Trim());
+        System.Array.Copy(nm, 0, p, 12, System.Math.Min(nm.Length, 15));
+        _conn.Enqueue(p);
+    }
+
+    /// Turn one settings flag on or off (0x0DC GP_CLI_COMMAND_CONFIG): the flag's bit set in the bitfield at
+    /// 4 (PlayerConfig), SetFlg@16 1 on / 2 off. The server answers with 0x0B4 holding every flag.
+    public void SetConfigFlag(uint flag, bool on)
+    {
+        if (_conn is null) return;
+        var p = new byte[20];
+        SubPacket.WriteHeader(p, 0x0DC);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), flag);
+        p[16] = on ? (byte)1 : (byte)2;
+        _conn.Enqueue(p);
+    }
+
+    /// The languages shown on your party search entry (0x0DB CONFIG_LANGUAGE, Kind@6 = 1, Param@36 the
+    /// mask: bit 0 Japanese, 1 English, 2 German, 3 French, 4 other). The server answers with 0x0B4.
+    public void SetPartyLanguages(byte mask)
+    {
+        if (_conn is null) return;
+        var p = new byte[40];
+        SubPacket.WriteHeader(p, 0x0DB);
+        p[6] = 1;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(36), mask);
+        _conn.Enqueue(p);
+    }
+
+    /// /random (0x0A2 DICE, the typed number@4); the server rolls and tells everyone in range.
+    public void RollDice(uint param) => SendU32(0x0A2, param);
+
+    /// /sitchair (0x113 SITCHAIR): Mode@4 0 toggle / 1 on / 2 off, ChairId@8 (0 the plain chair; the others
+    /// need their key item).
+    public void SitChair(uint mode, uint chair)
+    {
+        if (_conn is null) return;
+        var p = new byte[12];
+        SubPacket.WriteHeader(p, 0x113);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), mode);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(8), chair);
+        _conn.Enqueue(p);
+    }
+
+    /// /jump (0x11D JUMP): UniqueNo@4 and ActIndex@8 must be our own; the server echoes 0x11E to all.
+    public void Jump(uint myId, ushort myIndex)
+    {
+        if (_conn is null) return;
+        var p = new byte[16];
+        SubPacket.WriteHeader(p, 0x11D);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), myId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(8), myIndex);
+        _conn.Enqueue(p);
+    }
+
+    /// /jobmasterdisp (0x11B MASTERY_DISPLAY, Mode@4 0 off / 1 on): show the job master mark.
+    public void MasteryDisplay(bool on) => SendU32(0x11B, on ? 1u : 0u);
+
+    /// Ask for the server message (0x04B FRAGMENTS): Command@4 is the chunk (1 first, 2 a continuation),
+    /// Value1@6 the kind (1 server message, 2 fishing ranking), Value2@7 the language (2 English),
+    /// Timestamp@8, SizeTotal@12, Offset@16, DataSize@20. The server answers 0x04D with up to 236 bytes
+    /// of text per packet, so a long message is fetched by asking again at the next offset.
+    public void RequestServerMessage(int offset = 0, byte language = 2)
+    {
+        if (_conn is null) return;
+        var p = new byte[24];
+        SubPacket.WriteHeader(p, 0x04B);
+        p[4] = (byte)(offset == 0 ? 1 : 2);
+        p[6] = 1; p[7] = language;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(p.AsSpan(16), offset);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask the auto-translate dictionary for a word (0x02B TRANSLATE): FromIndex@4, ToIndex@5, Name@8.
+    /// The language indexes are 0 Japanese, 1 English. The server logs the request and answers nothing yet.
+    public void Translate(byte fromLanguage, byte toLanguage, string word)
+    {
+        if (_conn is null || string.IsNullOrWhiteSpace(word)) return;
+        var p = new byte[72];
+        SubPacket.WriteHeader(p, 0x02B);
+        p[4] = fromLanguage; p[5] = toLanguage;
+        var nm = System.Text.Encoding.ASCII.GetBytes(word.Trim());
+        System.Array.Copy(nm, 0, p, 8, System.Math.Min(nm.Length, 63));
+        _conn.Enqueue(p);
+    }
+
+    /// /itemsearch (0x02C ITEMSEARCH): Language@4, Name@8. Like the translate request, the server only
+    /// logs it for now.
+    public void ItemSearch(byte language, string name)
+    {
+        if (_conn is null || string.IsNullOrWhiteSpace(name)) return;
+        var p = new byte[72];
+        SubPacket.WriteHeader(p, 0x02C);
+        p[4] = language;
+        var nm = System.Text.Encoding.ASCII.GetBytes(name.Trim());
+        System.Array.Copy(nm, 0, p, 8, System.Math.Min(nm.Length, 63));
+        _conn.Enqueue(p);
+    }
+
+    /// /nominate and /propose (0x0A0 SWITCH_PROPOSAL): Kind@4 is the channel the proposal is announced
+    /// on (1 party, 2 linkshell, 3 linkshell 2, 5 say, 6 shout), then the text. Conquest voting.
+    public void SwitchProposal(byte kind, string text)
+    {
+        if (_conn is null) return;
+        var p = new byte[136];
+        SubPacket.WriteHeader(p, 0x0A0);
+        p[4] = kind;
+        var nm = System.Text.Encoding.ASCII.GetBytes(text ?? "");
+        System.Array.Copy(nm, 0, p, 5, System.Math.Min(nm.Length, 127));
+        _conn.Enqueue(p);
+    }
+
+    /// /vote (0x0A1 SWITCH_VOTE): Index@4 then the candidate's name.
+    public void SwitchVote(byte index, string name)
+    {
+        if (_conn is null) return;
+        var p = new byte[20];
+        SubPacket.WriteHeader(p, 0x0A1);
+        p[4] = index;
+        var nm = System.Text.Encoding.ASCII.GetBytes(name ?? "");
+        System.Array.Copy(nm, 0, p, 5, System.Math.Min(nm.Length, 15));
+        _conn.Enqueue(p);
+    }
+
+    /// /partyrequestcmd (0x11C PARTY_REQUEST): ask a player to let us join their party. UniqueNo@4,
+    /// ActIndex@8, Kind@10.
+    public void PartyRequest(uint targetId, ushort targetIndex, byte kind)
+    {
+        if (_conn is null) return;
+        var p = new byte[12];
+        SubPacket.WriteHeader(p, 0x11C);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), targetId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(8), targetIndex);
+        p[10] = kind;
+        _conn.Enqueue(p);
+    }
+
+    /// Ask for our party's group id (0x078 GROUP_CHECKID, a bare header). The server answers 0x0E1.
+    public void RequestGroupId()
+    {
+        if (_conn is null) return;
+        var p = new byte[4];
+        SubPacket.WriteHeader(p, 0x078);
+        _conn.Enqueue(p);
+    }
+
+    /// Assist channel, the mentor features (0x0B7 ASSIST_CHANNEL): Kind@4 0x24 thumbs up, 0x25 warn,
+    /// 0x26 mute, 0x27 unmute; sName@6; Mes@21 is always one space. The server looks the name up by
+    /// character, so it works on an offline player too.
+    public void AssistChannel(byte kind, string name)
+    {
+        if (_conn is null || string.IsNullOrWhiteSpace(name)) return;
+        var p = new byte[24];
+        SubPacket.WriteHeader(p, 0x0B7);
+        p[4] = kind;
+        var nm = System.Text.Encoding.ASCII.GetBytes(name.Trim());
+        System.Array.Copy(nm, 0, p, 6, System.Math.Min(nm.Length, 15));
+        p[21] = (byte)' ';
+        _conn.Enqueue(p);
+    }
+
+    /// World pass (0x01B FRIENDPASS): Para@4 1 begin, 2 confirm, 3 begin with gil, 4 confirm with gil.
+    /// The server answers 0x059 with the pass number on an odd Para.
+    public void WorldPass(ushort para)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x01B);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), para);
+        _conn.Enqueue(p);
+    }
+
+    /// Dress a mannequin (0x03B SUBCONTAINER). Kind@4 1 equip, 2 unequip, 5 strip; Category1@8 and
+    /// ItemIndex1@12 locate the mannequin itself, ContainerIndex@13 is the piece being changed (0 main,
+    /// 1 sub, 2 range, 3 head, 4 body, 5 hands, 6 legs, 7 feet), and Category2@16 / ItemIndex2@20 the gear.
+    /// The server only takes gear out of Storage (container 2) and locks whatever it puts on.
+    public void Subcontainer(uint kind, byte mannequinContainer, byte mannequinSlot, byte piece,
+                             byte gearContainer, byte gearSlot)
+    {
+        if (_conn is null) return;
+        var p = new byte[32];
+        SubPacket.WriteHeader(p, 0x03B);
+        void W32(int o, uint v) => System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(o), v);
+        W32(4, kind); W32(8, mannequinContainer);
+        p[12] = mannequinSlot; p[13] = piece;
+        W32(16, gearContainer);
+        p[20] = gearSlot;
+        _conn.Enqueue(p);
+    }
+
+    /// Mog House command (0x0CB MYROOM_IS): Kind@4 1 open / 2 close / 5 remodel, Param1@5, Param2@6.
+    /// The remodel styles are 615 San d'Oria, 616 Bastok, 617 Windurst, 618 Mog Patio; the server only
+    /// accepts the packet while you are standing in your own Mog House.
+    public void MyroomCommand(byte kind, ushort param2)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x0CB);
+        p[4] = kind;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(6), param2);
+        _conn.Enqueue(p);
+    }
+
+    /// Place a furnishing (0x0FA MYROOM_LAYOUT): ItemNo@4, ItemIndex@6, Category@7, FloorFlg@8,
+    /// x@9, y@10, z@11, v@12. Category must be a Mog Safe (1 or 9). An all-zero ItemNo is retail's
+    /// "finished rearranging" marker, which makes the server recompute moghancements.
+    public void MyroomLayout(ushort itemNo, byte slot, byte container, bool secondFloor,
+                             byte x, byte y, byte z, byte rotation)
+    {
+        if (_conn is null) return;
+        var p = new byte[16];
+        SubPacket.WriteHeader(p, 0x0FA);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), itemNo);
+        p[6] = slot; p[7] = container; p[8] = (byte)(secondFloor ? 1 : 0);
+        p[9] = x; p[10] = y; p[11] = z; p[12] = rotation;
+        _conn.Enqueue(p);
+    }
+
+    /// Put a placed furnishing back in the bag (0x0FB MYROOM_BANKIN): ItemNo@4, ItemIndex@6, Category@7.
+    /// The server refuses it when taking the piece out would overflow Storage, whose size it grants.
+    public void MyroomStoreFurniture(ushort itemNo, byte slot, byte container)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x0FB);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), itemNo);
+        p[6] = slot; p[7] = container;
+        _conn.Enqueue(p);
+    }
+
+    /// Gardening: put a seed or a crystal in a flowerpot (0x0FC MYROOM_PLANT_ADD). PlantItemNo@4,
+    /// AddItemNo@6, PlantItemIndex@8, AddItemIndex@9, PlantCategory@10, AddCategory@11.
+    public void MyroomPlantAdd(ushort potItem, byte potSlot, byte potContainer,
+                               ushort addItem, byte addSlot, byte addContainer)
+    {
+        if (_conn is null) return;
+        var p = new byte[12];
+        SubPacket.WriteHeader(p, 0x0FC);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), potItem);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(6), addItem);
+        p[8] = potSlot; p[9] = addSlot; p[10] = potContainer; p[11] = addContainer;
+        _conn.Enqueue(p);
+    }
+
+    /// Gardening: examine a pot (0x0FD MYROOM_PLANT_CHECK). The server answers with battle messages
+    /// naming the seed and each crystal fed so far, then a 0x0FA with the pot's current state.
+    public void MyroomPlantCheck(ushort potItem, byte potSlot, byte potContainer)
+        => SendPlant(0x0FD, potItem, potSlot, potContainer);
+
+    /// Gardening: harvest or discard (0x0FE MYROOM_PLANT_CROP). Cancel@8 0 harvests a mature plant,
+    /// 1 throws the crop away; either way the pot is emptied.
+    public void MyroomPlantCrop(ushort potItem, byte potSlot, byte potContainer, bool discard)
+    {
+        if (_conn is null) return;
+        var p = new byte[12];
+        SubPacket.WriteHeader(p, 0x0FE);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), potItem);
+        p[6] = potSlot; p[7] = potContainer; p[8] = (byte)(discard ? 1 : 0);
+        _conn.Enqueue(p);
+    }
+
+    /// Gardening: dry the plant so it stops growing (0x0FF MYROOM_PLANT_STOP).
+    public void MyroomPlantStop(ushort potItem, byte potSlot, byte potContainer)
+        => SendPlant(0x0FF, potItem, potSlot, potContainer);
+
+    // 0x0FD and 0x0FF carry the same three fields in the same places.
+    private void SendPlant(ushort id, ushort potItem, byte potSlot, byte potContainer)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, id);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), potItem);
+        p[6] = potSlot; p[7] = potContainer;
+        _conn.Enqueue(p);
+    }
+
+    private void SendU32(ushort id, uint value)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, id);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), value);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask the server to resend the party list (0x076 GP_CLI_COMMAND_GROUP_LIST_REQ, Kind@4 = 0), which retail
+    /// sends when its party member data looks wrong.
+    public void RequestPartyList()
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x076);
         _conn.Enqueue(p);
     }
 
@@ -512,11 +994,129 @@ public sealed class EntityBridge
         _conn.Enqueue(p);
     }
 
+    private readonly Dictionary<byte, long> _lastSortMs = new();
+
+    /// Set the search comment (0x0E0 GP_CLI_COMMAND_SET_USERMSG): sMessage[128]@4, installTime@132,
+    /// platform@136, two expansion masks@140/144, msgType@148. The server stores the message and type (an
+    /// empty message clears it) and ignores the rest. Types are the server's MSGTYPE (0x11 seek party...).
+    public void SetSearchComment(string text, uint type)
+    {
+        if (_conn is null) return;
+        var p = new byte[152];
+        SubPacket.WriteHeader(p, 0x0E0);
+        var msg = System.Text.Encoding.Latin1.GetBytes(text);
+        System.Array.Copy(msg, 0, p, 4, System.Math.Min(msg.Length, 127));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(148), text.Length == 0 ? 0u : type);
+        _conn.Enqueue(p);
+    }
+
+    /// Track a Wide Scan entry (0x0F5 GP_CLI_COMMAND_TRACKING_START, ActIndex u32@4). The server answers
+    /// with 0x0F5 position updates until 0x0F6 (GP_CLI_COMMAND_TRACKING_END) stops it.
+    public void TrackStart(ushort actIndex)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x0F5);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), actIndex);
+        _conn.Enqueue(p);
+    }
+
+    public void TrackEnd()
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x0F6);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask for both currency blocks: 0x10F (answered by 0x113) and 0x115 (answered by 0x118). Both are bare
+    /// headers. Retail sends them when the Currencies window opens; nothing else fills that screen.
+    public void RequestCurrencies()
+    {
+        if (_conn is null) return;
+        foreach (ushort op in new ushort[] { 0x10F, 0x115 })
+        {
+            var p = new byte[4];
+            SubPacket.WriteHeader(p, op);
+            _conn.Enqueue(p);
+        }
+    }
+
+    /// Ask for the conquest standings (0x05A GP_CLI_COMMAND_REQCONQUEST, a bare header). The server answers
+    /// with 0x05E, which the Conquest page reads.
+    public void RequestConquest()
+    {
+        if (_conn is null) return;
+        var p = new byte[4];
+        SubPacket.WriteHeader(p, 0x05A);
+        _conn.Enqueue(p);
+    }
+
+    /// Equip a whole set in one packet (0x051 EQUIPSET_SET): Count@4, then up to 16 four-byte entries from
+    /// 8 (inventory slot, equipment slot, container). Retail sends this for a gear set; one 0x050 per piece
+    /// is the slow way, and the pieces can land out of order when the server is busy.
+    public void EquipSet((byte invSlot, byte equipSlot, byte container)[] pieces)
+    {
+        if (_conn is null || pieces.Length == 0) return;
+        int n = System.Math.Min(pieces.Length, 16);
+        var p = new byte[72];
+        SubPacket.WriteHeader(p, 0x051);
+        p[4] = (byte)n;
+        for (int i = 0; i < n; i++)
+        {
+            int o = 8 + i * 4;
+            p[o] = pieces[i].invSlot;
+            p[o + 1] = pieces[i].equipSlot;
+            p[o + 2] = pieces[i].container;
+        }
+        _conn.Enqueue(p);
+    }
+
+    /// Tell the server which floor of a multi-level zone we moved to (0x0F2 SUBMAPCHANGE): State@4,
+    /// SubMapNumber@6. The server stores it as the character's boundary, which is what puts you back on
+    /// the right floor at the next login.
+    public void ChangeSubMap(ushort subMap)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x0F2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(6), subMap);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask where the party is in this zone (0x0D2 MAP_GROUP, ZoneNo@4, which must be our zone); the server
+    /// answers one 0x0A0 per member here, ourselves included.
+    public void RequestPartyPositions(ushort zone)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x0D2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), zone);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask which home points the character has (0x114 GP_CLI_COMMAND_MAP_MARKERS, a bare header). The
+    /// server answers with 0x063 type 6.
+    public void RequestMapMarkers()
+    {
+        if (_conn is null) return;
+        var p = new byte[4];
+        SubPacket.WriteHeader(p, 0x114);
+        _conn.Enqueue(p);
+    }
+
     /// Sort + consolidate stacks in a container (0x03A GP_CLI_COMMAND_ITEM_STACK): Category@4 (u32) is the
     /// container id (LOC_*). The server merges partial stacks and compacts the bag.
     public void SortContainer(byte container)
     {
         if (_conn is null) return;
+        // The server force-logs-out a client that sorts one container twice within a second (its
+        // "lightluggage" check, 0x03a_item_stack.cpp), so a repeat inside two seconds is dropped here, the
+        // one place every sort goes through.
+        long now = System.Environment.TickCount64;
+        if (_lastSortMs.TryGetValue(container, out var last) && now - last < 2000) return;
+        _lastSortMs[container] = now;
         var p = new byte[8];
         SubPacket.WriteHeader(p, 0x03A);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), container);
@@ -548,7 +1148,18 @@ public sealed class EntityBridge
 
     /// Send a raw pre-built sub-packet (used by addon packet injection). The bytes are the full sub-packet
     /// including the 4-byte header; the send loop stamps the sequence counter as usual.
-    public void InjectRaw(byte[] subPacket) => _conn?.Enqueue(subPacket);
+    /// Send an addon's packet (windower.packets.inject_outgoing, Ashita's packet manager). The header is
+    /// rewritten from the id and the real length, padded to whole words: GearSwap builds its 0x01A by hand
+    /// with a size byte that does not match its 28 bytes, and the server drops any packet whose size is
+    /// not the struct's ("Bad packet size 01A").
+    public void InjectRaw(int id, byte[] subPacket)
+    {
+        if (_conn is null || subPacket.Length < 4) return;
+        var p = new byte[(subPacket.Length + 3) & ~3];
+        subPacket.CopyTo(p, 0);
+        SubPacket.WriteHeader(p, id);
+        _conn.Enqueue(p);
+    }
 
     /// Ask the server for a widescan/tracking sweep (0x0F4 GP_CLI_COMMAND_TRACKING_LIST): SendFlg@4 must
     /// be 1. The server replies with one 0x0F4 per mob in range (range depends on the job's widescan tier).
@@ -571,6 +1182,30 @@ public sealed class EntityBridge
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), targetId);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(8), targetIndex);
         _conn.Enqueue(p);
+    }
+
+    /// Hand items to an NPC (0x036 GP_CLI_COMMAND_ITEM_TRANSFER), which is how a quest turn-in reaches the NPC's
+    /// onTrade. Not the player trade window: the server's 0x032/0x034/0x033 trade is between two players
+    /// and never calls an NPC script. Layout, from the server's own packet struct: UniqueNo@4, quantity
+    /// u32[10]@8, inventory slot u8[10]@48, ActIndex u16@58, item count u8@60, 64 bytes. The server takes
+    /// 1 to 9 entries and drops the packet past 6 yalms. Gil is inventory slot 0.
+    public void TradeNpc(uint npcId, ushort npcIndex, IReadOnlyList<(byte Slot, uint Qty)> items)
+        => _conn?.Enqueue(BuildTradeNpc(npcId, npcIndex, items));
+
+    public static byte[] BuildTradeNpc(uint npcId, ushort npcIndex, IReadOnlyList<(byte Slot, uint Qty)> items)
+    {
+        var p = new byte[64];
+        SubPacket.WriteHeader(p, 0x036);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), npcId);
+        int n = System.Math.Min(items.Count, 9);
+        for (int i = 0; i < n; i++)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(8 + 4 * i), items[i].Qty);
+            p[48 + i] = items[i].Slot;
+        }
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(58), npcIndex);
+        p[60] = (byte)n;
+        return p;
     }
 
     // --- Crafting guild shop -------------------------------------------------------------------------
@@ -662,19 +1297,22 @@ public sealed class EntityBridge
     }
 
     // --- Delivery box (0x04D PBX) --------------------------------------------------------------------
-    /// Drive the delivery box. Command: 0x0D DeliOpen, 0x0E PostOpen, 0x0F PostClose, 0x0A Get,
-    /// 0x08 Accept, 0x09 Reject, 0x03 Send, 0x07 Confirm, 0x0C Query.
-    /// Layout: Command@4 BoxNo@5 PostWorkNo@6 ItemWorkNo@7 ItemStacks@8(i32) Result@12 ResParam1-3@13-15
-    /// TargetName[16]@16.
-    public void DeliveryCommand(byte command, sbyte boxNo = 0, sbyte slot = 0, int stacks = 0, string? targetName = null)
+    /// One delivery-box command. Layout: Command@4 BoxNo@5 PostWorkNo@6 (the box slot) ItemWorkNo@7 (the
+    /// inventory slot, for sending) ItemStacks@8 (i32) Result@12 ResParam1-3@13-15 TargetName[16]@16. The
+    /// server validates every field per command (0x04d_pbx.cpp) and unused ones must be -1, so the
+    /// defaults are -1 and each caller sets only what its command uses. BoxNo is 1 incoming, 2 outgoing,
+    /// -1 for the open and close commands. Note the names: 0x0E PostOpen opens the INCOMING box and 0x0D
+    /// DeliOpen the outgoing one.
+    public void DeliveryCommand(byte command, sbyte boxNo = -1, sbyte postSlot = -1, sbyte itemSlot = -1,
+                                int stacks = -1, string? targetName = null)
     {
         if (_conn is null) return;
         var p = new byte[32];
         SubPacket.WriteHeader(p, 0x04D);
         p[4] = command;
         p[5] = unchecked((byte)boxNo);
-        p[6] = 0;                       // PostWorkNo
-        p[7] = unchecked((byte)slot);   // ItemWorkNo (box slot)
+        p[6] = unchecked((byte)postSlot);
+        p[7] = unchecked((byte)itemSlot);
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(p.AsSpan(8), stacks);
         if (!string.IsNullOrEmpty(targetName))
         {
@@ -684,6 +1322,48 @@ public sealed class EntityBridge
         _conn.Enqueue(p);
     }
 
+    /// Open the incoming box the way retail does: enter it (0x0E), list what is already there (Work), and
+    /// ask how many new parcels wait (Check). The Check reply sets WorldState.DboxNewCount, and
+    /// PullNewDeliveries brings them in.
+    public void OpenDeliveryBox()
+    {
+        DeliveryCommand(0x0E);
+        DeliveryCommand(0x01, 1);
+        DeliveryCommand(0x05, 1);
+    }
+
+    /// Pull each new parcel into a free slot of the open incoming box (Recv, ItemWorkNo must be 1).
+    public void PullNewDeliveries(int count)
+    {
+        if (_conn is null) return;
+        var box = _conn.State.DboxIn;
+        for (sbyte s = 0; s < 8 && count > 0; s++)
+            if (box[s].Item == 0) { DeliveryCommand(0x06, 1, s, 1); count--; }
+    }
+
+    /// Open the outgoing box (0x0D) and list it (Work on box 2).
+    public void OpenSendBox()
+    {
+        DeliveryCommand(0x0D);
+        DeliveryCommand(0x01, 2);
+    }
+
+    /// Mail a whole inventory stack: Set puts it in an outgoing slot (ItemWorkNo is the inventory slot,
+    /// ItemStacks the count, the name the recipient) and Send dispatches that slot. The server runs them
+    /// in order, so they go out together.
+    public void SendParcel(sbyte postSlot, byte invSlot, int qty, string recipient)
+    {
+        DeliveryCommand(0x02, 2, postSlot, unchecked((sbyte)invSlot), qty, recipient);
+        DeliveryCommand(0x03, 2, postSlot);
+    }
+
+    /// Take back a parcel that has not been sent yet (Get on the outgoing box).
+    public void TakeBackParcel(sbyte slot) => DeliveryCommand(0x0A, 2, slot);
+
+    public void TakeDelivery(sbyte slot) => DeliveryCommand(0x0A, 1, slot);
+    public void ReturnDelivery(sbyte slot) => DeliveryCommand(0x09, 1, slot);
+    public void CloseDeliveryBox() => DeliveryCommand(0x0F);
+
     /// Equip or unequip a linkshell pearl (0x0C4 GROUP_COMLINK_ACTIVE): colour bitfield@4 (unused by us),
     /// ItemIndex@6 (inventory slot), Category@7 (container), ActiveFlg@8 (0 Unequip, 1 Equip),
     /// sComLinkName[15]@12, LinkshellId@27 (1 = linkshell 1, 2 = linkshell 2).
@@ -692,10 +1372,57 @@ public sealed class EntityBridge
         if (_conn is null) return;
         var p = new byte[28];
         SubPacket.WriteHeader(p, 0x0C4);
+        p[5] = 0xF0;   // colour alpha 15: the server rejects anything else
         p[6] = invSlot;
         p[7] = container;
         p[8] = (byte)(equip ? 1 : 0);
         p[27] = linkshellId;
+        _conn.Enqueue(p);
+    }
+
+    /// Turn a New Linkshell into a linkshell (0x0C4 with ActiveFlg 1 on item 512): the colour as four 4-bit
+    /// fields at 4 (r, g, b, then alpha 15), the item's slot, and the name 6-bit encoded at 12.
+    public void CreateLinkshell(byte invSlot, string name, byte r, byte g, byte b)
+    {
+        if (_conn is null || string.IsNullOrWhiteSpace(name)) return;
+        var p = new byte[28];
+        SubPacket.WriteHeader(p, 0x0C4);
+        p[4] = (byte)((r & 0xF) | (g & 0xF) << 4);
+        p[5] = (byte)((b & 0xF) | 0xF0);
+        p[6] = invSlot;
+        p[7] = 0;
+        p[8] = 1;
+        XiHeadless.Game.LinkshellNames.Encode(name).CopyTo(p, 12);
+        p[27] = 1;
+        _conn.Enqueue(p);
+    }
+
+    /// Make a linkpearl from the equipped linkshell or pearlsack (0x0C3 GROUP_COMLINK_MAKE): State@4 = 0,
+    /// LinkshellId@5 1 or 2. The pearl goes into the inventory.
+    public void MakeLinkpearl(byte linkshellId)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, 0x0C3);
+        p[5] = linkshellId;
+        _conn.Enqueue(p);
+    }
+
+    /// Ask for (0x0E1) or set (0x0E2) a linkshell's message. Bitfields at 4 and 5 (the linkshell slot, 0 or
+    /// 1, in the top two bits of 5), Category@6, ItemIndex@7, seqId@10, uniqNo@12, sMessage[128]@16. Only
+    /// linkshell 1's message can be set.
+    public void LinkshellMessage(bool set, int lsSlot, string text = "")
+    {
+        if (_conn is null) return;
+        var p = new byte[144];
+        SubPacket.WriteHeader(p, set ? 0x0E2 : 0x0E1);
+        p[5] = (byte)((lsSlot & 0x3) << 6);
+        if (set)
+        {
+            p[4] = 0x40;   // the "changing the message" flag (bit 6); bit 5 would change who may post instead
+            var t = System.Text.Encoding.Latin1.GetBytes(text);
+            System.Array.Copy(t, 0, p, 16, System.Math.Min(t.Length, 127));
+        }
         _conn.Enqueue(p);
     }
 
@@ -723,9 +1450,112 @@ public sealed class EntityBridge
         _conn.Enqueue(p);
     }
 
-    /// Open your own bazaar (0x109) / close it (0x104). Both are header-only.
+    /// Take, drop or claim a Record of Eminence (0x10C ROE_START, 0x10D ROE_REMOVE, 0x10E ROE_CLAIM):
+    /// ObjectiveId u16@4. The server answers with the updated record list.
+    public void RoeCommand(ushort packetId, ushort objective)
+    {
+        if (_conn is null) return;
+        var p = new byte[8];
+        SubPacket.WriteHeader(p, packetId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), objective);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask for the blacklist (0x03C BLACK_LIST, 24 unused bytes); the server answers 0x041.
+    public void RequestBlacklist()
+    {
+        if (_conn is null) return;
+        var p = new byte[28];
+        SubPacket.WriteHeader(p, 0x03C);
+        _conn.Enqueue(p);
+    }
+
+    /// Add a player to the blacklist or take them off (0x03D BLACK_EDIT): SAVE_BLACK@4 (ID, Name[16]@8),
+    /// Mode@24 0 add / 1 remove. The server finds the player by name and answers 0x042.
+    public void EditBlacklist(string name, bool add)
+    {
+        if (_conn is null || string.IsNullOrWhiteSpace(name)) return;
+        var p = new byte[28];
+        SubPacket.WriteHeader(p, 0x03D);
+        var nm = System.Text.Encoding.ASCII.GetBytes(name.Trim());
+        System.Array.Copy(nm, 0, p, 8, System.Math.Min(nm.Length, 15));
+        p[24] = add ? (byte)0 : (byte)1;
+        _conn.Enqueue(p);
+    }
+
+    /// Ask which job and chair emotes are unlocked (0x119 EMOTE_LIST, a bare header); the server answers 0x11A.
+    public void RequestEmoteList()
+    {
+        if (_conn is null) return;
+        var p = new byte[4];
+        SubPacket.WriteHeader(p, 0x119);
+        _conn.Enqueue(p);
+    }
+
+    /// Ask the guild's recipe book (0x058 RECIPE): skill@4 (1 Woodworking to 8 Cooking), level@6 (your craft
+    /// level), Param0@8, Mode@10 (1 a sample recipe, 2 the list for a rank, 3 one recipe's materials),
+    /// Param1@12 (the page, a multiple of 16), Param2@14, Param3@16 (which recipe on the page),
+    /// Param4@18 (the rank). The server answers 0x031.
+    public void RequestRecipe(ushort craftSkill, ushort craftLevel, ushort mode, ushort page = 0,
+                              ushort index = 0, ushort rank = 0)
+    {
+        if (_conn is null) return;
+        var p = new byte[20];   // the header plus eight u16 fields; the server refuses any other size
+        SubPacket.WriteHeader(p, 0x058);
+        void W(int o, ushort v) => System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(o), v);
+        W(4, craftSkill); W(6, craftLevel); W(10, mode); W(12, page); W(16, index); W(18, rank);
+        _conn.Enqueue(p);
+    }
+
+    /// Mark one key item examined (0x064 SCENARIOITEM): UniqueNo@4, LookItemFlag[16]@8 (the 512 bits of one
+    /// table), ActIndex@72, TableIndex@74. The server adds the set bits to its seen list; it sends nothing
+    /// back, so the caller updates its own copy.
+    public void MarkKeyItemSeen(uint myId, ushort myIndex, int keyItem)
+    {
+        if (_conn is null || keyItem < 0) return;
+        var p = new byte[76];
+        SubPacket.WriteHeader(p, 0x064);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), myId);
+        int bit = keyItem % 512;
+        p[8 + bit / 8] = (byte)(1 << (bit % 8));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(72), myIndex);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(74), (ushort)(keyItem / 512));
+        _conn.Enqueue(p);
+    }
+
+    /// Leave price-setting and open your bazaar (0x109, header only). The server refuses it unless
+    /// BazaarSetPrices came first.
     public void BazaarOpen() { if (_conn is null) return; var p = new byte[4]; SubPacket.WriteHeader(p, 0x109); _conn.Enqueue(p); }
-    public void BazaarClose() { if (_conn is null) return; var p = new byte[4]; SubPacket.WriteHeader(p, 0x104); _conn.Enqueue(p); }
+
+    /// Leave the bazaar you are browsing (0x104 BAZAAR_EXIT, header only), which tells its owner.
+    public void BazaarExit() { if (_conn is null) return; var p = new byte[4]; SubPacket.WriteHeader(p, 0x104); _conn.Enqueue(p); }
+
+    /// Start setting prices (0x10B BAZAAR_CLOSE, AllListClearFlg@4 = 0): customers are sent away and the
+    /// bazaar stays shut until BazaarOpen.
+    public void BazaarSetPrices() { if (_conn is null) return; var p = new byte[8]; SubPacket.WriteHeader(p, 0x10B); _conn.Enqueue(p); }
+
+    /// Price one inventory slot for the bazaar (0x10A BAZAAR_ITEMSET): ItemIndex@4, Price@8; 0 takes it off.
+    public void BazaarPrice(byte invSlot, uint price)
+    {
+        if (_conn is null) return;
+        var p = new byte[12];
+        SubPacket.WriteHeader(p, 0x10A);
+        p[4] = invSlot;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(8), price);
+        _conn.Enqueue(p);
+    }
+
+    /// The bazaar message others see when they check you (0x0DE INSPECT_MESSAGE, sInspectMessage[123]@4;
+    /// the server keeps 120 bytes).
+    public void SetBazaarMessage(string text)
+    {
+        if (_conn is null) return;
+        var p = new byte[128];
+        SubPacket.WriteHeader(p, 0x0DE);
+        var b = System.Text.Encoding.Latin1.GetBytes(text);
+        System.Array.Copy(b, 0, p, 4, System.Math.Min(b.Length, 120));
+        _conn.Enqueue(p);
+    }
 
     // --- reconnect / resume ---
     // The map link is UDP with no connection state, so a dropped link looks like silence rather than an

@@ -5,18 +5,24 @@
 #
 #   bash tools/ground-holes.sh 117 Tahrongi "0,0,0" "200,0,200"
 #
-# Baseline on a good build: 43-257 px out of ~1.27M (0.003-0.02%), and those are HUD text, not ground.
+# Baseline on a good build (2026-10-08, after the crop and fog fixes): 50 px, HUD text. Forcing alpha on every
+# mesh as a positive control reads ~447k px in East Sarutabaruta, so the check does see holes.
 # Anything in the thousands means the ground has real holes in it.
 # Jason's criterion: no LARGE blotch of sky colour where the ground should be.
+# Water is off for the check (VELLICHOR_NOWATER): the translucent water plane drew over East Sarutabaruta's
+# holes and tinted them purple, so they slipped past the magenta match. Zone fog no longer tints the
+# magenta background either (Main.cs), which had the same effect everywhere.
 # Magenta background makes "sky" unambiguous; we report the biggest connected magenta blob
 # in the lower half of the frame.
 ZONE="$1"; NAME="$2"; shift 2
 for AT in "$@"; do
   T=$(echo "${ZONE}_$AT" | tr ',.-' '___')
-  timeout 200 env VELLICHOR_ZONE=$ZONE VELLICHOR_PLAYER_AT="$AT" VELLICHOR_MAGENTA=1 \
+  timeout 200 env VELLICHOR_ZONE=$ZONE VELLICHOR_PLAYER_AT="$AT" VELLICHOR_MAGENTA=1 VELLICHOR_NOWATER=1 \
     VELLICHOR_SHOT=/tmp/sb_$T.png VELLICHOR_SHOT_FRAME=200 \
     /Applications/Godot_mono.app/Contents/MacOS/Godot --path . > /dev/null 2>&1
-  read BIG TOT < <(magick /tmp/sb_$T.png -crop 100%x50%+0+50% +repage -fuzz 14% \
+  # -gravity south keeps the bottom half. "-crop 100%x50%+0+50%" read the offset as 50 PIXELS, so this
+  # measured the top of the frame, mostly sky, which only looked fine because fog greyed the magenta.
+  read BIG TOT < <(magick /tmp/sb_$T.png -gravity south -crop 100%x50%+0+0 +repage -fuzz 14% \
       -fill white -opaque magenta -fill black +opaque white \
       -define connected-components:verbose=true -define connected-components:area-threshold=20 \
       -connected-components 8 null: 2>/dev/null \

@@ -85,30 +85,54 @@ public sealed class ModelResolver
         [5] = (22, 36), [6] = (22, 36), [7] = (58, 73), [8] = (68, 55),
     };
 
-    // Sheath mount per (race, weapon SKILL): anchor bone + rotation (pitch,yaw,roll degrees) in the bone's
-    // local frame + a position nudge. Skill-specific because e.g. a great AXE's broad head and a great SWORD's
-    // flat blade need different rolls (~90° apart) even though both go on the back. Tuned by render against
-    // Jason's reference shots on Mithra (race 7); other races fall back to in-hand until tuned. Skill ids:
-    // 2 Dagger, 3 Sword, 4 GreatSword, 5 Axe, 6 GreatAxe, 7 Scythe, 8 Polearm, 9 Katana, 10 GreatKatana,
-    // 11 Club, 12 Staff. See ffxi-weapon-sheath notes.
-    private static readonly Dictionary<(int race, int skill), (int bone, float pitch, float yaw, float roll, float px, float py, float pz)> WeaponMounts = new()
+    // Where a sheathed weapon sits, in the character's own model space (see ModelDecoder: a forced part
+    // with a model-space offset is placed by that offset alone, so one pose serves every race). The axes,
+    // established by moving a weapon 0.4 along one at a time and reading the baked bounds back:
+    //   +X forward, +Y DOWN (feet at 0, head top at -H), +Z the character's left.
+    // Every weapon DAT shares an origin at the grip with the blade running along -Z, so one rotation per
+    // weapon kind works for all of them: pitch 90 stands a one-hander blade-down, and the roll tips the
+    // tip back so it does not plant straight into the ground.
+    // Tuned by render on a Tarutaru (TunedHeight) with the Onion Sword and the Butterfly Axe, checked
+    // against the Elvaan and the Galka, whose bodies are twice the size.
+    private static readonly Dictionary<int, (float pitch, float yaw, float roll, float px, float py, float pz)> SheathPoses = new()
     {
-        // Mithra (7). Hips: bone 20 = right, bone 18 = left, pitch 90 = blade down. Back: bone 2, pitch -90 = up.
-        [(7, 2)]  = (20, 90f, 0f, 0f, 0f, 0f, 0f),    // Dagger      -> right hip
-        [(7, 3)]  = (18, 90f, 0f, 0f, 0f, 0f, 0f),    // Sword       -> left hip
-        [(7, 5)]  = (18, 90f, 0f, 0f, 0f, 0f, 0f),    // Axe (1H)    -> left hip
-        [(7, 9)]  = (18, 90f, 0f, 0f, 0f, 0f, 0f),    // Katana      -> left hip
-        [(7, 11)] = (18, 90f, 0f, 0f, 0f, 0f, 0f),    // Club        -> left hip
-        [(7, 4)]  = (2, -65f, 0f, 25f, 0.15f, 0.30f, 0.20f), // GreatSword -> back, edge out. The zero
-                                                              // offset ran it up the spine centreline and
-                                                              // out through the skull; X clears the torso,
-                                                              // Y drops the grip to shoulder height, Z sits
-                                                              // it behind the back.
-        [(7, 10)] = (18, 120f, 0f, 30f, 0f, 0f, 0f),  // GreatKatana -> LEFT HIP, angled down-back (samurai carry, the one 2H not on the back)
-        [(7, 6)]  = (2, -90f, 0f, 90f, 0f, 0.3f, 0f), // GreatAxe    -> back, broad side out; +Y drops the heavy head from the ear to the shoulder
-        [(7, 7)]  = (2, -90f, 0f, 90f, 0f, 0.3f, 0f), // Scythe      -> back, broad side out, same down-offset
-        [(7, 8)]  = (2, -65f, 0f, 0f, 0.15f, 0.30f, 0.20f),  // Polearm -> back (pole, roll ~irrelevant)
-        [(7, 12)] = (2, -65f, 0f, 0f, 0.15f, 0.30f, 0.20f),  // Staff   -> back
+        // One-handers: left hip, blade down, angled back.
+        [2]  = (90f, 0f, -30f, 0f, -0.40f, 0.21f),   // Dagger
+        [3]  = (90f, 0f, -30f, 0f, -0.40f, 0.21f),   // Sword
+        [5]  = (90f, 0f, -30f, 0f, -0.40f, 0.21f),   // Axe
+        [9]  = (90f, 0f, -30f, 0f, -0.40f, 0.21f),   // Katana
+        [11] = (90f, 0f, -30f, 0f, -0.40f, 0.21f),   // Club
+        // Two-handers: across the back, head up over the shoulder.
+        [4]  = (-115f, 0f, 25f, -0.14f, -0.48f, 0.05f),  // GreatSword
+        [6]  = (-115f, 0f, 25f, -0.14f, -0.48f, 0.05f),  // GreatAxe
+        [7]  = (-115f, 0f, 25f, -0.14f, -0.48f, 0.05f),  // Scythe
+        [8]  = (-115f, 0f, 25f, -0.14f, -0.48f, 0.05f),  // Polearm
+        [10] = (-115f, 0f, 25f, -0.14f, -0.48f, 0.05f),  // GreatKatana
+        [12] = (-115f, 0f, 25f, -0.14f, -0.48f, 0.05f),  // Staff
+    };
+
+    /// Each race's standing height in model units (the top of its head mesh), measured once with
+    /// VELLICHOR_PARTBOUNDS. A sheath pose is a fraction of the body, so it scales by this; the weapon
+    /// itself is one size for everyone, which is why a Taru's axe hangs past its feet and a Galka's does not.
+    private static readonly Dictionary<int, float> RaceHeight = new()
+    {
+        [1] = 1.79f, [2] = 1.67f, [3] = 2.08f, [4] = 1.96f,
+        [5] = 0.99f, [6] = 1.01f, [7] = 1.69f, [8] = 2.31f,
+    };
+    private const float TunedHeight = 1.01f;   // the Tarutaru the poses were tuned on
+
+    /// Back weapons' depth behind the body per race (model units), where height scaling put them off the back.
+    /// Hume male and Galka measured; the other slim races take the Hume value until measured.
+    private static readonly Dictionary<int, float> BackDepth = new()
+    {
+        [1] = -0.10f, [2] = -0.10f, [3] = -0.10f, [4] = -0.10f, [5] = -0.14f, [6] = -0.14f, [7] = -0.10f, [8] = -0.34f,
+    };
+
+    /// Hip weapons' distance out from the body's centre per race (model units). Hume male and Galka measured by
+    /// front renders; the other slim races take the Hume value, Tarutaru keeps its tuned 0.21.
+    private static readonly Dictionary<int, float> HipWidth = new()
+    {
+        [1] = 0.20f, [2] = 0.20f, [3] = 0.20f, [4] = 0.20f, [5] = 0.21f, [6] = 0.21f, [7] = 0.20f, [8] = 0.38f,
     };
 
     static float Deg(float d) => d * (float)System.Math.PI / 180f;
@@ -135,10 +159,20 @@ public sealed class ModelResolver
     (int bone, System.Numerics.Matrix4x4 offset)? WeaponMount(int race, int modelId)
     {
         if (_weaponSkill is null || !_weaponSkill.TryGetValue(modelId, out var skill)) return null;
-        if (!WeaponMounts.TryGetValue((race, skill), out var m)) return null;
+        if (!SheathPoses.TryGetValue(skill, out var m)) return null;   // hand-to-hand and ranged stay as they are
+        float s = (RaceHeight.TryGetValue(race, out var h) ? h : TunedHeight) / TunedHeight;
+        // How far behind the body a back weapon sits follows the body's thickness, not its height: scaled by
+        // height, a Hume's great axe hung a hand's width off its back (Jason: "floating on the back"). Measured
+        // by side renders with VELLICHOR_WEAP_POS: the shaft meets the back at -0.10 on a Hume, -0.34 on a Galka.
+        float px = m.px < 0 && BackDepth.TryGetValue(race, out var d) ? d : m.px * s;
+        // Hip weapons likewise: out from the hip by the body's width, not its height (the dagger hung clear of a
+        // Hume's hip at 0.37; it meets the hip at 0.20, a Galka's at 0.38).
+        float pz = m.pz > 0.15f && HipWidth.TryGetValue(race, out var w) ? w : m.pz * s;
         var off = System.Numerics.Matrix4x4.CreateFromYawPitchRoll(Deg(m.yaw), Deg(m.pitch), Deg(m.roll))
-                * System.Numerics.Matrix4x4.CreateTranslation(m.px, m.py, m.pz);
-        return (m.bone, off);
+                * System.Numerics.Matrix4x4.CreateTranslation(px, m.py * s, pz);
+        // Bone 1 is the first bone under the root on every race: a sheathed weapon rides the torso. In
+        // model space the bone does not place the weapon, it only says what it moves with.
+        return (1, off);
     }
 
     // race -> ordered "Battle Stance" animation DATs (data/models/animation-paths.json). Each entry is one
@@ -193,14 +227,56 @@ public sealed class ModelResolver
     /// fingerprint. Unarmed picks the five-swing set, which is hand-to-hand; anything else picks a
     /// three-swing set, which is the ordinary melee shape, and the specific weapon family still needs the
     /// draw-clip letter mapping (see the TODO).
-    public List<string> BattleAnimPaths(int race, bool unarmed = false)
+    /// GordianXI (CharacterEquipmentResolver, MIT, after xi-model-viewer's characters.json) found the pack named in the
+    /// data: the main weapon DAT's Info (0x45) byte 3 is a weapon animation type, numbered per race, and each race maps the
+    /// 16 types to its battle packs below. Bare hands fight as the race's hand-to-hand type (Hume male 2, Hume female 3,
+    /// Elvaan female and Mithra 1, the rest 0), the one pack with the off-hand and kick swings (bti*, cti*, dti*). The
+    /// fingerprint below stays as the fallback for a weapon whose DAT gives no usable type.
+    private static readonly Dictionary<int, int> UnarmedType = new() { [1] = 2, [2] = 3, [3] = 0, [4] = 1, [5] = 0, [6] = 0, [7] = 1, [8] = 0 };
+    private static readonly Dictionary<int, (int Folder, int File)[]> BattlePackByType = new()
+    {
+        [1] = new[] { (32, 13), (32, 14), (32, 15), (32, 16), (32, 17), (32, 18), (32, 19), (98, 55), (32, 20), (32, 13), (32, 21), (32, 13), (32, 13), (32, 13), (32, 13), (32, 13) },
+        [2] = new[] { (36, 117), (36, 118), (36, 119), (36, 120), (36, 121), (36, 122), (98, 86), (36, 123), (36, 117), (36, 117), (36, 124), (36, 117), (36, 117), (36, 117), (36, 117), (36, 117) },
+        [3] = new[] { (41, 84), (41, 85), (41, 86), (98, 117), (41, 87), (41, 88), (41, 89), (41, 90), (41, 91), (41, 92), (41, 93), (41, 84), (41, 84), (41, 84), (41, 84), (41, 84) },
+        [4] = new[] { (46, 57), (46, 58), (46, 59), (46, 60), (46, 57), (99, 20), (46, 61), (99, 21), (46, 57), (46, 57), (46, 62), (46, 57), (46, 57), (46, 57), (46, 57), (46, 57) },
+        [5] = new[] { (51, 19), (51, 20), (51, 21), (99, 55), (51, 22), (51, 23), (51, 19), (51, 19), (51, 19), (51, 19), (51, 24), (51, 19), (51, 19), (51, 19), (51, 19), (51, 19) },
+        [7] = new[] { (56, 14), (56, 15), (56, 16), (99, 86), (56, 17), (56, 18), (56, 19), (56, 20), (56, 21), (56, 14), (56, 22), (56, 14), (56, 14), (56, 14), (56, 14), (56, 14) },
+        [8] = new[] { (60, 112), (60, 113), (60, 114), (60, 115), (99, 117), (60, 116), (60, 117), (60, 118), (99, 118), (60, 112), (60, 119), (60, 112), (60, 112), (60, 112), (60, 112), (60, 112) },
+    };
+
+    /// The weapon animation type a main weapon's DAT names (Info byte 3), or -1.
+    public int WeaponAnimType(int race, int mainModelId)
+    {
+        if (EquipPath(race == 6 ? 6 : race, SlotMain, mainModelId) is not { } path) return -1;
+        try
+        {
+            var d = File.ReadAllBytes(path);
+            foreach (var c in Vellichor.Dat.ChunkReader.Walk(d))
+                if (c.Type == 0x45 && c.PayloadLength > 3) return d[c.PayloadOffset + 3] is var b && b != 0xFF ? b : -1;
+        }
+        catch { }
+        return -1;
+    }
+
+    public List<string> BattleAnimPaths(int race, bool unarmed = false, int mainModelId = 0)
     {
         var found = new List<string>();
+        // Both Tarutaru share one skeleton (the Skeleton table maps race 6 to race 5's file), so the female
+        // uses the male's battle motions; animation-paths.json lists only race 5. Without this a Tarutaru
+        // female had no swing and no combat stance and stood idle through a fight.
+        if (race == 6) race = 5;
         if (_battleAnims is null || !_battleAnims.TryGetValue(race, out var paths) || paths.Count == 0) return found;
 
         int setIndex = -1;
         // VELLICHOR_BATTLESET still forces one set, for identification work.
         if (int.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_BATTLESET"), out var forced)) setIndex = forced;
+        else if ((unarmed ? (UnarmedType.TryGetValue(race, out var u) ? u : -1) : WeaponAnimType(race, mainModelId)) is var type and >= 0
+                 && BattlePackByType.TryGetValue(race, out var byType)
+                 && Abs($"ROM/{byType[System.Math.Min(type, byType.Length - 1)].Folder}/{byType[System.Math.Min(type, byType.Length - 1)].File}.dat") is { } typed)
+        {
+            found.Add(typed);
+            return found;
+        }
         else
         {
             // Unarmed is settled by direct evidence rather than by shape: the hand-to-hand set is the one
@@ -243,7 +319,12 @@ public sealed class ModelResolver
         return map;
     }
 
-    public (string skeleton, List<string> parts, List<int> forceBones, List<System.Numerics.Matrix4x4> forceOffsets)? PcRecipe(in EntityLook look)
+    /// Part groups in a recipe: 0 an ordinary part, 1 a weapon as sheathed at rest, 2 the same weapon drawn in the
+    /// hand. A sheathable weapon is assembled both ways and the model shows one set by combat state.
+    public const int GroupNormal = 0, GroupSheathed = 1, GroupDrawn = 2;
+
+    public (string skeleton, List<string> parts, List<int> forceBones, List<System.Numerics.Matrix4x4> forceOffsets,
+            List<bool> offsetsInModelSpace, List<int> groups)? PcRecipe(in EntityLook look)
     {
         if (_model is null || !Skeleton.TryGetValue(look.Race, out var skelRel)) return null;
         var skel = Abs(skelRel);
@@ -256,10 +337,14 @@ public sealed class ModelResolver
         // weapon can be placed/oriented (sheathed at a hip/back, blade angled) instead of dropped at the bone
         // origin. Identity for normal skinned parts and for hand-held weapons with no correction.
         var forceOffsets = new List<System.Numerics.Matrix4x4>();
+        // Per part: is its offset a pose in the character's own space (a sheathed weapon) or a transform in
+        // the anchor bone's local frame (everything else, including a weapon left in the hand)?
+        var modelSpace = new List<bool>();
+        var groups = new List<int>();
         // forceBone: a weapon is rigid, so bind ALL its verts to one bone (a hand grip or a sheath anchor);
         // else it collapses to the feet. -1 = normal skinned part.
-        void Add(string? p, int forceBone = -1, System.Numerics.Matrix4x4? offset = null)
-        { if (p is not null) { parts.Add(p); forceBones.Add(forceBone); forceOffsets.Add(offset ?? System.Numerics.Matrix4x4.Identity); } }
+        void Add(string? p, int forceBone = -1, System.Numerics.Matrix4x4? offset = null, bool inModelSpace = false, int group = GroupNormal)
+        { if (p is not null) { parts.Add(p); forceBones.Add(forceBone); forceOffsets.Add(offset ?? System.Numerics.Matrix4x4.Identity); modelSpace.Add(inModelSpace); groups.Add(group); } }
         (int mainHand, int subHand) = HandBones.TryGetValue(look.Race, out var hb) ? hb : (-1, -1);
 
         // Face (index by the Face byte; table is 1-based F1A.. so clamp into range).
@@ -279,7 +364,17 @@ public sealed class ModelResolver
         {
             var path = EquipPath(race, slot, modelId);
             if (path is null) return;
-            if (SheatheWeapons && WeaponMount(race, modelId) is { } wm) Add(path, wm.bone, wm.offset);  // sheathed
+            // Diagnosis hook (VELLICHOR_WEAPON_NATIVE=1): skin the weapon to the joints its own vertices name, the race
+            // skeleton's weapon mounts, which GordianXI says the idle and battle clips carry between sheath and hand.
+            if (System.Environment.GetEnvironmentVariable("VELLICHOR_WEAPON_NATIVE") == "1") { Add(path); return; }
+            // A sheathable weapon goes in twice, on the torso and in the hand; the model shows the sheathed one at rest
+            // and the drawn one while engaged (CharacterModel.SetWeaponsDrawn). Jason: weapons "never get
+            // unsheathed for combat", because only the sheathed copy existed.
+            if (SheatheWeapons && WeaponMount(race, modelId) is { } wm)
+            {
+                Add(path, wm.bone, wm.offset, inModelSpace: true, group: GroupSheathed);
+                Add(path, handBone, group: GroupDrawn);
+            }
             else Add(path, handBone);                                                  // in-hand (identity offset)
         }
         AddWeapon(SlotMain, look.Main & 0x0FFF, mainHand, isSub: false);
@@ -288,7 +383,7 @@ public sealed class ModelResolver
         // We have no per-animation weapon visibility yet, so hide it entirely rather than float it at the hand.
         // TODO: show the ranged model only while a ranged (shoot) motion is playing.
 
-        return parts.Count > 0 ? (skel, parts, forceBones, forceOffsets) : null;
+        return parts.Count > 0 ? (skel, parts, forceBones, forceOffsets, modelSpace, groups) : null;
     }
 
     /// The NAKED base body of a race as labeled (slot → DAT path) parts + the skeleton DAT — so a tool

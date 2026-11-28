@@ -36,6 +36,13 @@ public static class ZoneRenderer
                 uvs[i] = new Vector2(m.Uvs[i * 2], m.Uvs[i * 2 + 1]);
             arrays[(int)Mesh.ArrayType.TexUV] = uvs;
         }
+        if (m.Colors is { Length: > 0 })
+        {
+            var cols = new Color[m.Colors.Length / 3];
+            for (int i = 0; i < cols.Length; i++)
+                cols[i] = new Color(m.Colors[i * 3], m.Colors[i * 3 + 1], m.Colors[i * 3 + 2]);
+            arrays[(int)Mesh.ArrayType.Color] = cols;
+        }
         arrays[(int)Mesh.ArrayType.Index] = m.Indices;
         var mesh = new ArrayMesh();
         mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);

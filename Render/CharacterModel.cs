@@ -53,7 +53,8 @@ public sealed class CharacterModel
     /// part's vertices bind to that single bone (used to hang rigid weapon meshes off the hand grip bone).</param>
     public static CharacterModel? DecodeAssembled(byte[] skeletonDat, IReadOnlyList<byte[]> partDats,
         IReadOnlyList<byte[]>? clipDats = null, IReadOnlyList<int>? forceBones = null,
-        IReadOnlyList<System.Numerics.Matrix4x4>? forceOffsets = null)
+        IReadOnlyList<System.Numerics.Matrix4x4>? forceOffsets = null, IReadOnlyList<bool>? offsetsInModelSpace = null,
+        IReadOnlyList<int>? partGroups = null)
     {
         ModelDecoder.Skeleton? sk = null;
         var clips = new Dictionary<string, byte[]>();
@@ -70,21 +71,77 @@ public sealed class CharacterModel
         if (sk is null) return null;
 
         var meshes = new List<MeshData>();
+        var meshGroups = new List<int>();
         var diag = new System.Text.StringBuilder();
         for (int pi = 0; pi < partDats.Count; pi++)
         {
             int before = meshes.Count, tris = 0;
             int forceBone = forceBones is not null && pi < forceBones.Count ? forceBones[pi] : -1;
             System.Numerics.Matrix4x4? forceOffset = forceOffsets is not null && pi < forceOffsets.Count ? forceOffsets[pi] : null;
-            try { var pm = ModelDecoder.DecodeMeshesWithSkeleton(partDats[pi], sk, forceBone, forceOffset); meshes.AddRange(pm); foreach (var m in pm) tris += m.TriangleCount; }
+            bool modelSpace = offsetsInModelSpace is not null && pi < offsetsInModelSpace.Count && offsetsInModelSpace[pi];
+            int group = partGroups is not null && pi < partGroups.Count ? partGroups[pi] : 0;
+            try
+            {
+                var pm = ModelDecoder.DecodeMeshesWithSkeleton(partDats[pi], sk, forceBone, forceOffset, modelSpace);
+                meshes.AddRange(pm);
+                foreach (var m in pm) { tris += m.TriangleCount; meshGroups.Add(group); }
+            }
             catch (Exception e) { diag.Append($"\n  part{pi}: EXCEPTION {e.GetType().Name} ({ModelDecoder.MeshDiag.Trim()})"); continue; }
             diag.Append($"\n  part{pi}: {meshes.Count - before} mesh(es), {tris} tris  [{ModelDecoder.MeshDiag.Trim()}]");
+            // Diagnosis (VELLICHOR_PARTBOUNDS=1): each part's extent in model space. Tuning a weapon mount by
+            // eye off a perspective render guesses at the axes; the numbers say which way the thing points.
+            if (System.Environment.GetEnvironmentVariable("VELLICHOR_PARTBOUNDS") == "1")
+            {
+                float x0 = float.MaxValue, y0 = float.MaxValue, z0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue, z1 = float.MinValue;
+                for (int mi = before; mi < meshes.Count; mi++)
+                {
+                    var ps = meshes[mi].Positions;
+                    for (int k = 0; k + 2 < ps.Length; k += 3)
+                    {
+                        x0 = Math.Min(x0, ps[k]); x1 = Math.Max(x1, ps[k]);
+                        y0 = Math.Min(y0, ps[k + 1]); y1 = Math.Max(y1, ps[k + 1]);
+                        z0 = Math.Min(z0, ps[k + 2]); z1 = Math.Max(z1, ps[k + 2]);
+                    }
+                }
+                if (x1 > x0) Godot.GD.Print($"[partbounds] part{pi} bone={forceBone} x[{x0:0.00},{x1:0.00}] y[{y0:0.00},{y1:0.00}] z[{z0:0.00},{z1:0.00}]");
+            }
         }
         ModelDecoder.MeshDiag = $"ASSEMBLY {partDats.Count} parts:" + diag; // so the viewer prints EVERY part, not just the last
         if (meshes.Count == 0) return null;
 
-        return Build(meshes, partDats, sk.Bones, clips);
+        var model = Build(meshes, partDats, sk.Bones, clips);
+        model._meshGroups = meshGroups.ToArray();
+        return model;
     }
+
+    // Per mesh: 0 ordinary, 1 sheathed weapon, 2 drawn weapon (ModelResolver.GroupNormal and friends).
+    private int[] _meshGroups = System.Array.Empty<int>();
+    public const string SheathedNode = "weapon_sheathed", DrawnNode = "weapon_drawn";
+
+    /// Show the weapon in the hand (engaged) or on the body (at rest), on an instance this model built.
+    public static void SetWeaponsDrawn(Node root, bool drawn)
+    {
+        foreach (var n in root.FindChildren(SheathedNode + "*", "MeshInstance3D", true, false)) ((Node3D)n).Visible = !drawn;
+        foreach (var n in root.FindChildren(DrawnNode + "*", "MeshInstance3D", true, false)) ((Node3D)n).Visible = drawn;
+    }
+
+    /// A character surface's material for one texture.
+    public static StandardMaterial3D SurfaceMaterial(Texture2D tex) => new()
+    {
+        AlbedoTexture = tex,
+        CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+        TextureFilter = BaseMaterial3D.TextureFilterEnum.LinearWithMipmapsAnisotropic,
+        // FFXI textures are pre-lit; shading them (with weak/absent ambient) is what made models
+        // muddy-dark and painted inward-facing faces solid black. Unshaded = true texture color.
+        ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+        // Alpha is a cutout, not a fade. A character texture's alpha is 0 where the shape stops
+        // (hair strands, eyelashes, fringes, ragged hems) and 224 or 255 everywhere else, the
+        // high values being a specular level rather than coverage. Ignoring it drew the cut-away
+        // texels as solid blocks of whatever colour they held. A scissor at one half drops the
+        // zeros and leaves the rest untouched, and needs no depth sorting the way blending would.
+        Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor,
+        AlphaScissorThreshold = 0.5f,
+    };
 
     /// Shared: build per-mesh materials from the 0x20 textures across the given source DATs, and package.
     private static CharacterModel Build(List<MeshData> meshes, IReadOnlyList<byte[]> textureDats,
@@ -100,15 +157,7 @@ public sealed class CharacterModel
                 if (img is null || texMat.ContainsKey(img.Id)) continue;
                 var gi = Image.CreateFromData(img.Width, img.Height, false, Image.Format.Rgba8, img.Rgba);
                 gi.GenerateMipmaps();
-                texMat[img.Id] = new StandardMaterial3D
-                {
-                    AlbedoTexture = ImageTexture.CreateFromImage(gi),
-                    CullMode = BaseMaterial3D.CullModeEnum.Disabled,
-                    TextureFilter = BaseMaterial3D.TextureFilterEnum.LinearWithMipmapsAnisotropic,
-                    // FFXI textures are pre-lit; shading them (with weak/absent ambient) is what made models
-                    // muddy-dark and painted inward-facing faces solid black. Unshaded = true texture color.
-                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-                };
+                texMat[img.Id] = SurfaceMaterial(ImageTexture.CreateFromImage(gi));
             }
 
         var fallback = new StandardMaterial3D
@@ -189,6 +238,9 @@ public sealed class CharacterModel
             var am = new ArrayMesh();
             am.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arr);
             var inst = new MeshInstance3D { Mesh = am, MaterialOverride = _mat[mi] };
+            int g = mi < _meshGroups.Length ? _meshGroups[mi] : 0;
+            if (g == 1) inst.Name = $"{SheathedNode}{mi}";
+            else if (g == 2) { inst.Name = $"{DrawnNode}{mi}"; inst.Visible = false; }   // at rest until engaged
             s.AddChild(inst);
             inst.Skin = s.CreateSkinFromRestTransforms();
             inst.Skeleton = inst.GetPathTo(s);
@@ -209,9 +261,16 @@ public sealed class CharacterModel
     /// Best clip whose name starts with any of the given prefixes (e.g. "wlk","run" / "idl"), else null.
     public string? FindClip(params string[] prefixes)
     {
+        // The lowest matching name, not the dictionary's order: "si" picked si21 (the stand-up's upper half)
+        // for sitting, which the frame capture showed. Lowest also prefers a motion's lower half ("...0").
         foreach (var pre in prefixes)
+        {
+            string? best = null;
             foreach (var name in _clipPayloads.Keys)
-                if (name.StartsWith(pre, StringComparison.OrdinalIgnoreCase)) return name;
+                if (name.StartsWith(pre, StringComparison.OrdinalIgnoreCase) && (best is null || string.CompareOrdinal(name, best) < 0))
+                    best = name;
+            if (best is not null) return best;
+        }
         return null;
     }
 
@@ -245,6 +304,21 @@ public sealed class CharacterModel
             _clipFps[name] = useFps;
         }
         return (tracks, _clipFrames[name], _clipFps[name]);
+    }
+
+    /// Merge another DAT's motion clips (0x2B) into this model, replacing same-named ones: a weapon skill's
+    /// DAT carries its own swing for the race, played when the weapon skill lands.
+    public int AddClips(byte[] dat)
+    {
+        int n = 0;
+        foreach (var c in ChunkReader.Walk(dat))
+        {
+            if (c.Type != 0x2b || c.PayloadOffset + c.PayloadLength > dat.Length) continue;
+            _clipPayloads[c.Name] = dat[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)];
+            _clipCache.Remove(c.Name); _clipFrames.Remove(c.Name); _clipFps.Remove(c.Name);
+            n++;
+        }
+        return n;
     }
 
     private readonly Dictionary<string, int> _clipFrames = new();

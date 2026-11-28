@@ -39,6 +39,8 @@ public static class EffectFx
             VertexColorUseAsAlbedo = true, // per-particle color/alpha from the process material
             CullMode = BaseMaterial3D.CullModeEnum.Disabled,
             DisableReceiveShadows = true,
+            // Fog on an additive quad adds the fog colour over its transparent part: a grey rectangle at night.
+            DisableFog = additive,
         };
     }
 
@@ -76,6 +78,13 @@ public static class EffectFx
         _ => new Color(0.90f, 0.90f, 0.95f),   // none / physical
     };
 
+    /// ElementColor's index for a synthesis crystal (0x030 EffectNum: 0x10 water, 0x11 wind, 0x12 fire,
+    /// 0x13 earth, 0x14 lightning, 0x15 ice, 0x16 light, 0x17 dark), 0 for none.
+    public static int SynthElement(short effect) => effect switch
+    {
+        0x10 => 6, 0x11 => 3, 0x12 => 1, 0x13 => 4, 0x14 => 5, 0x15 => 2, 0x16 => 7, 0x17 => 8, _ => 0,
+    };
+
     /// A one-shot burst at a world position: a short outward puff of additive billboards that frees itself
     /// when it finishes. Used for spell impacts, weaponskill hits and cures.
     public static void Burst(Node parent, Vector3 at, Color tint, float scale = 1f, int count = 90)
@@ -111,6 +120,38 @@ public static class EffectFx
         // Free after the last particle dies. A timer rather than the finished signal, because a one-shot
         // emitter with Explosiveness 0.9 reports finished before its particles have faded.
         var t = parent.GetTree()?.CreateTimer(1.4);
+        t?.Connect(SceneTreeTimer.SignalName.Timeout, Callable.From(() => { if (GodotObject.IsInstanceValid(p)) p.QueueFree(); }));
+    }
+
+    private static StandardMaterial3D? _dustMat;
+
+    /// A footstep's puff of dust: a few soft, earth-coloured, alpha-blended dots that rise a little and fade.
+    public static void Dust(Node parent, Vector3 at)
+    {
+        _dustMat ??= BillboardMat(SoftDot(), additive: false);
+        var ramp = new Gradient
+        {
+            Offsets = new[] { 0f, 1f },
+            Colors = new[] { new Color(0.62f, 0.55f, 0.44f, 0.55f), new Color(0.62f, 0.55f, 0.44f, 0f) },
+        };
+        var p = new GpuParticles3D
+        {
+            Amount = 6, Lifetime = 0.7, OneShot = true, Explosiveness = 0.95f, LocalCoords = false, Position = at,
+            VisibilityAabb = new Aabb(new Vector3(-2, -1, -2), new Vector3(4, 3, 4)),
+            DrawPass1 = new QuadMesh { Size = new Vector2(0.35f, 0.35f), Material = _dustMat },
+        };
+        var mat = new ParticleProcessMaterial
+        {
+            EmissionShape = ParticleProcessMaterial.EmissionShapeEnum.Sphere, EmissionSphereRadius = 0.15f,
+            Direction = new Vector3(0, 1, 0), Spread = 70f, Gravity = new Vector3(0, -0.4f, 0),
+            ColorRamp = new GradientTexture1D { Gradient = ramp },
+        };
+        mat.SetParam(ParticleProcessMaterial.Parameter.InitialLinearVelocity, new Vector2(0.3f, 0.8f));
+        mat.SetParam(ParticleProcessMaterial.Parameter.Scale, new Vector2(0.7f, 1.3f));
+        p.ProcessMaterial = mat;
+        parent.AddChild(p);
+        p.Emitting = true;
+        var t = parent.GetTree()?.CreateTimer(1.2);
         t?.Connect(SceneTreeTimer.SignalName.Timeout, Callable.From(() => { if (GodotObject.IsInstanceValid(p)) p.QueueFree(); }));
     }
 
