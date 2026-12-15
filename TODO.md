@@ -3410,6 +3410,9 @@ Under the in-game rule, nothing below is checked.
       the body lying still, and by t+27s the server had despawned it. AWAITING JASON'S OWN LOOK. The second
       half of his report (the mob drawn alive again) did not reproduce here; it may have been the server
       respawning the Rarab, which is its normal behaviour.
+- [ ] Herald portrait of charid 115 draws only a pair of legs: no body, head or arms. Seen 2026-12-15 in the full
+      portrait sweep after the weapon fix; not investigated yet. Next: read its look from the server DB and render it
+      with VELLICHOR_PC to see which parts resolve.
 - [~] Weapons are held wrong. Reported by Jason 2026-10-09: Zzthenenfen's axe crossed the body like a staff.
       Cause: only Mithra had sheath mounts, so every other race bound the weapon rigidly to the palm bone
       with no orientation at all. Fixed for every race at once rather than by tuning eight skeletons:
