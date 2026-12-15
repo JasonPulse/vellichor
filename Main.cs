@@ -419,7 +419,14 @@ public partial class Main : Node3D
             var clipDats = new System.Collections.Generic.List<byte[]>();
             foreach (var cp in (System.Environment.GetEnvironmentVariable("VELLICHOR_PC_CLIPDAT") ?? "").Split(';', System.StringSplitOptions.RemoveEmptyEntries))
                 try { clipDats.Add(System.IO.File.ReadAllBytes(System.IO.Path.Combine(_corpusDir, cp.Trim()))); } catch (System.Exception e) { GD.Print($"[pc] clip DAT {cp}: {e.Message}"); }
-            var model = Render.CharacterModel.DecodeAssembled(System.IO.File.ReadAllBytes(r.skeleton), partBytes, clipDats.Count > 0 ? clipDats : null, forceBones, forceOffsets, r.offsetsInModelSpace, r.groups);
+            // Weapons drawn means the character is engaged, so stand in the weapon's combat stance (btl) the way the
+            // live client does, from the same battle-motion DAT. In the relaxed idle a drawn blade hangs at whatever
+            // angle the idle hand happens to hold, which in a portrait read as a weapon held upside down.
+            bool battleStance = !Render.ModelResolver.SheatheWeapons && (look.Main != 0 || look.Sub != 0);
+            if (battleStance)
+                foreach (var bp in resolver.BattleAnimPaths(race, unarmed: false, mainModelId: look.Main))
+                { clipDats.Add(System.IO.File.ReadAllBytes(bp)); GD.Print($"[pc] battle stance from {bp}"); }
+            var model =Render.CharacterModel.DecodeAssembled(System.IO.File.ReadAllBytes(r.skeleton), partBytes, clipDats.Count > 0 ? clipDats : null, forceBones, forceOffsets, r.offsetsInModelSpace, r.groups);
             if (model is null) { GD.Print("[pc] assembly failed"); return; }
             if (System.Environment.GetEnvironmentVariable("VELLICHOR_MESHDIAG") is not null)
                 GD.Print("[meshdiag]" + Vellichor.Dat.ModelDecoder.MeshDiag);
@@ -433,7 +440,7 @@ public partial class Main : Node3D
                     GD.Print($"  bone {bi,3} parent={skel.GetBoneParent(bi),3} rest=({o.X:0.00},{o.Y:0.00},{o.Z:0.00})");
                 }
             string want = System.Environment.GetEnvironmentVariable("VELLICHOR_ANIM") ?? "";
-            var clipName = want.Length > 0 ? model.FindClip(want) : model.FindClip("idl", "wlk", "");
+            var clipName = want.Length > 0 ? model.FindClip(want) : battleStance ? model.FindClip("btl", "idl", "wlk", "") : model.FindClip("idl", "wlk", "");
             if (clipName is not null && model.Clip(clipName) is { } cc)
             {
                 var driver = new Render.AnimationDriver(); AddChild(driver);
@@ -474,7 +481,20 @@ public partial class Main : Node3D
             // inspect left/right completeness — a side profile hides a missing lateral half.
             float camDeg = float.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_PC_CAM"), out var cd) ? cd : 270f; // default: FORWARD-facing (character looks at camera)
             float ca = Mathf.DegToRad(camDeg);
-            _cam.Active = false; _cam.Position = ctr + new Vector3(Mathf.Sin(ca) * rad, 0, Mathf.Cos(ca) * rad); _cam.LookAt(ctr, Vector3.Up);
+            // Portrait framing (xiherald renders through here): a 30 degree lens from further back flattens the
+            // perspective, and the eye sits at chest height looking slightly down. Level with the hips at the default
+            // 75 degrees, the legs came out large and the head small, reading as a shot aimed at the feet.
+            float h = hasA ? wa.Size.Y : mb2.Size.Y;
+            _cam.Fov = 30f;
+            rad *= Mathf.Tan(Mathf.DegToRad(37.5f)) / Mathf.Tan(Mathf.DegToRad(15f));
+            var aim = ctr + new Vector3(0, h * 0.08f, 0);
+            var dir = new Vector3(Mathf.Sin(ca), 0, Mathf.Cos(ca));
+            _cam.Active = false; _cam.Position = aim + dir * rad + new Vector3(0, h * 0.25f, 0); _cam.LookAt(aim, Vector3.Up);
+            // Characters use the retail actor shader, lit by the zone's sun. With no zone loaded the sun is straight
+            // overhead, so only shoulders and hair caught it and the whole front of the body sat in ambient. Light
+            // the model from the camera's side, above and a little to its left, as a portrait key light.
+            var key = (dir + new Vector3(0, 0.9f, 0) + dir.Cross(Vector3.Up) * 0.35f).Normalized();
+            RenderingServer.GlobalShaderParameterSet(Render.XiLighting.SunDir, key);
             return;
         }
 
