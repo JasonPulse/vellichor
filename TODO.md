@@ -79,11 +79,6 @@ Reclassified 2026-11-26. Only items that cannot move until Jason acts are here. 
 place below with their notes updated; every retail look, retail capture, DLL lookup and second-player test
 was moved back to agent work as an `UNBLOCKED 2026-11-26` note.
 
-- [ ] Create a classic GitHub PAT with only `write:packages` and give it through the secret card (it timed out
-      twice on 2026-11-28). It uploads the DAT subset to private GHCR, becomes xiherald's `GHCR_TOKEN` secret
-      and the cluster's ghcr pull secret. Unblocks the CI-built portrait renderer, which fixes Milliennial's
-      Herald portrait (stale renderer image maps Mithra body 31 to plate `ROM/52/44`; the tree has Savage `52/43`).
-      Workflow and scripts are in xiherald `tools/portraits/` and `.github/workflows/renderer.yml`.
 - [ ] Run the release workflow with a push, so release.yml's LuaJIT copy steps run in CI.
       Item: "LuaJIT native packaging for win-x64 + export bundling".
 - [ ] Decide whether to keep shipping the battle-mode table derived from Windower's BSD-licensed
