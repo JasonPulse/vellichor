@@ -111,7 +111,13 @@ global uniform vec3 xi_actor_moon;
 global uniform vec3 xi_actor_ambient;
 global uniform sampler2D xi_point_lights : filter_nearest;
 varying vec3 xi_lit;
+// The Compatibility renderer works in sRGB space and writes ALBEDO out as is, so decoding to linear there applied
+// the curve twice: colours came out dark and oversaturated (skin a deep orange). Forward+ wants linear.
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+vec3 xi_to_linear(vec3 c) { return c; }
+#else
 vec3 xi_to_linear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
+#endif
 vec3 xi_light(vec3 n, vec3 amb, vec3 sun, vec3 moon) {
     vec3 L = normalize(xi_sun_dir);
     return amb + max(dot(n, L), 0.0) * sun + max(dot(n, -L), 0.0) * moon;
