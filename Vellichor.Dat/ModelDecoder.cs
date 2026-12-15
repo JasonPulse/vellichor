@@ -73,6 +73,9 @@ public static class ModelDecoder
     public sealed class Skeleton
     {
         public required SkelBone[] Bones { get; init; }
+        /// The joint-reference table after the bones: each entry names a joint. Reference 127 is the right-hand
+        /// weapon socket, 126 the left, 125 the shield mount. Empty when the skeleton has no table.
+        public int[] JointRefs { get; init; } = System.Array.Empty<int>();
         public string Diag = "";
     }
 
@@ -116,9 +119,19 @@ public static class ModelDecoder
                 F(p, o + 2), F(p, o + 6), F(p, o + 10), F(p, o + 14), // quat x,y,z,w
                 F(p, o + 18), F(p, o + 22), F(p, o + 26)));           // trans x,y,z
         }
+        // After the bones (header of 4 bytes, 30 per bone): u16 reference count, 2 pad, then 26-byte records whose
+        // first u16 is a joint index. Layout from GordianXI SkeletonDecoder.cs (MIT) after vekien/xi-model-viewer.
+        var refs = new List<int>();
+        int ra = 4 + hdrCount * 30;
+        if (hdrCount > 0 && ra + 4 <= p.Length)
+        {
+            int nr = U16(p, ra);
+            for (int i = 0; i < nr && ra + 4 + (i + 1) * 26 <= p.Length; i++) refs.Add(U16(p, ra + 4 + i * 26));
+        }
         return new Skeleton
         {
             Bones = bones.ToArray(),
+            JointRefs = refs.ToArray(),
             Diag = $"hdr={bestHdr} bones={bones.Count} (hdrCount={hdrCount}) unitQuats={bestScore}",
         };
     }

@@ -74,16 +74,28 @@ public sealed class ModelResolver
     /// PC / humanoid NPC (look type 1): the race skeleton DAT + the ordered list of part DATs (face +
     /// visible armor slots + weapons), each resolved to an absolute path. Unequipped visible armor uses
     /// model 0 (the naked body part). Returns null if the race/skeleton is unknown.
-    // Grip bone per race for attaching WEAPONS (which are rigid meshes that otherwise skin to a root bone at
-    // the origin and end up at the feet). +Z hand = main (right), -Z hand = sub (left). Found by dumping each
-    // skeleton's bind pose (the palm = upper-body, laterally-offset, finger-rich bone). See ffxi-model notes.
-    private static readonly Dictionary<int, (int main, int sub)> HandBones = new()
+    // The weapon sockets of a race skeleton: (right hand, left hand) joints, read from the skeleton's own
+    // joint-reference table (refs 127 and 126). A drawn weapon's grip takes the socket's transform, as retail does
+    // (GordianXI EntityModelLoader.ResolveWeaponParentOverrides). This replaced a per-race table picked by eye, whose
+    // joints sat a few links up the arm and on the wrong side for most races: blades came out through the wrist and
+    // upside down. Cached per skeleton path.
+    private readonly Dictionary<string, (int main, int sub)> _handSockets = new();
+
+    (int main, int sub) HandSockets(string skelPath)
     {
-        [1] = (80, 66), [2] = (47, 62), [3] = (61, 47), [4] = (88, 74),
-        // Taru (5, and 6 which reuses it): (20,34) were the clavicles, so weapons floated at the chest.
-        // The real palms are 22 (+Z, main/right) and 36 (-Z, sub/left) — verified by rest-pose lateral offset.
-        [5] = (22, 36), [6] = (22, 36), [7] = (58, 73), [8] = (68, 55),
-    };
+        if (_handSockets.TryGetValue(skelPath, out var hs)) return hs;
+        hs = (-1, -1);
+        var d = File.ReadAllBytes(skelPath);
+        foreach (var c in Vellichor.Dat.ChunkReader.Walk(d))
+        {
+            if (c.Type != 0x29) continue;
+            var refs = Vellichor.Dat.ModelDecoder.DecodeSkeleton(d[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)]).JointRefs;
+            if (refs.Length > 127) hs = (refs[127], refs[126]);
+            break;
+        }
+        _handSockets[skelPath] = hs;
+        return hs;
+    }
 
     // Where a sheathed weapon sits, in the character's own model space (see ModelDecoder: a forced part
     // with a model-space offset is placed by that offset alone, so one pose serves every race). The axes,
@@ -345,7 +357,7 @@ public sealed class ModelResolver
         // else it collapses to the feet. -1 = normal skinned part.
         void Add(string? p, int forceBone = -1, System.Numerics.Matrix4x4? offset = null, bool inModelSpace = false, int group = GroupNormal)
         { if (p is not null) { parts.Add(p); forceBones.Add(forceBone); forceOffsets.Add(offset ?? System.Numerics.Matrix4x4.Identity); modelSpace.Add(inModelSpace); groups.Add(group); } }
-        (int mainHand, int subHand) = HandBones.TryGetValue(look.Race, out var hb) ? hb : (-1, -1);
+        (int mainHand, int subHand) = HandSockets(skel);
 
         // Face (index by the Face byte; table is 1-based F1A.. so clamp into range).
         if (_face is not null && _face.TryGetValue(look.Race, out var faces) && faces.Count > 0)

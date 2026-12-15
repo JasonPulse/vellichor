@@ -3422,6 +3422,12 @@ Under the in-game rule, nothing below is checked.
       angled back, two-handers lie across the back with the head over the shoulder. Checked by render on
       Tarutaru, Elvaan, Galka, Hume and Mithra, and IN GAME on Zzthenenfen, whose Butterfly Axe now rides
       across her back. AWAITING JASON'S OWN LOOK.
+      2026-12-15: drawn weapons were still wrong (Jason: katana "upside down and through the wrist", sword "off to
+      the side"). The per-race HandBones table was picked by eye and named joints a few links up the arm, on the
+      wrong side for most races (Mithra 58/73 against real sockets 78/63). The hand now comes from the skeleton's
+      joint-reference table, ref 127 right and 126 left (ModelDecoder.Skeleton.JointRefs,
+      ModelResolver.HandSockets). Offline renders: Mithra katanas in both fists, Taru sword upright in the right
+      fist, Hume sword in the right fist with the guard at the hand. Left: Jason's look at a Herald portrait and in game.
 - [~] Melee reach. Reported by Jason 2026-10-09: he had to walk the character in by hand because the server
       kept answering "out of range". Cause: two copies of the stop distance. The auto-approach already knew
       the server's melee check is tighter than 3.5 yalms and used 2.2; /follow still stopped at 3.5, so
