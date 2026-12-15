@@ -43,9 +43,20 @@ public static class ZoneRenderer
                 cols[i] = new Color(m.Colors[i * 3], m.Colors[i * 3 + 1], m.Colors[i * 3 + 2]);
             arrays[(int)Mesh.ArrayType.Color] = cols;
         }
+        var flags = (Mesh.ArrayFormat)0;
+        if (m.Custom0 is { Length: > 0 } c0 && c0.Length == verts.Length * 4)
+        {
+            arrays[(int)Mesh.ArrayType.Custom0] = c0;
+            flags = (Mesh.ArrayFormat)((int)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift);
+        }
+        if (m.Custom1 is { Length: > 0 } c1 && c1.Length == verts.Length * 4)
+        {
+            arrays[(int)Mesh.ArrayType.Custom1] = c1;
+            flags |= (Mesh.ArrayFormat)((int)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift);
+        }
         arrays[(int)Mesh.ArrayType.Index] = m.Indices;
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, flags);
         return mesh;
     }
 

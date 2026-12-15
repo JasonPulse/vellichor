@@ -253,7 +253,7 @@ public partial class Main
     {
         string npc = ws.Entities.TryGetValue(ws.EventNpcId, out var e) ? e.Name : "";
         return new DMsgDecoder.Names(ws.MyName, npc, false, false, Typed: TypedName, Counted: CountedName,
-                                     PlayerFemale: FemaleRace(ws.MyLook.Race));
+                                     PlayerFemale: FemaleRace(ws.MyLook.Race), Player: ws.MyName, Speaker: npc);
     }
 
     private int _sortSeenArrivals = -1;

@@ -24,6 +24,9 @@ corpus/
 # install at runtime; the path is configured in settings, not bundled in the repo.
 *.dat
 *.DAT
+# The DAT decoder project's folder is code, but core.ignorecase lets the two rules above match its name, which
+# kept every file added to it since out of git (StatusIcons.cs, Atrac3/).
+!/Vellichor.Dat/
 ROM/
 ROM[0-9]/
 ROM[0-9][0-9]/

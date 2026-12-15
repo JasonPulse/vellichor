@@ -49,6 +49,39 @@ public sealed class MeshData
     public byte[]? TriangleMaterial { get; init; }
     public const byte WallBit = 0x10, CameraTransparentBit = 0x20;
 
+    /// <summary>Character parts only (GordianXI gear occlusion, after xi-tools docs/gear/pose.md): the 0x2A mesh's
+    /// header byte 3, what it hides on other pieces, and this piece's display type, byte 13 of the 0x8010 block in
+    /// force when it was read (0 before any). See <see cref="GearHides"/>.</summary>
+    public byte OccludeType { get; init; }
+    public byte DisplayType { get; init; }
+
+    /// <summary>Whether a worn set whose occlude types are <paramref name="occlude"/> hides a piece of display type
+    /// <paramref name="displayType"/>: hair (1) under 0x02-0x06, hair (2, 3) under 0x04-0x06, the face (4) under 0x05,
+    /// wrists (5) under 0x12, pants (6) under 0x32, shins (7) under 0x22. Checked by Gordian on Hume male DATs: a full
+    /// helm (0x05) with a sleeved body (0x12) hides 14 face pieces and 2 hand pieces.</summary>
+    public static bool GearHides(System.Collections.Generic.ISet<byte> occlude, byte displayType) => displayType switch
+    {
+        1 => occlude.Overlaps(new byte[] { 0x02, 0x03, 0x04, 0x05, 0x06 }),
+        2 or 3 => occlude.Overlaps(new byte[] { 0x04, 0x05, 0x06 }),
+        4 => occlude.Contains(0x05),
+        5 => occlude.Contains(0x12),
+        6 => occlude.Contains(0x32),
+        7 => occlude.Contains(0x22),
+        _ => false,
+    };
+
+    /// <summary>Zone meshes with the 48-byte vertex: the per-vertex wind offset at 0x0C, 3 floats per vertex in the
+    /// mesh's own space. Retail draws such a vertex at position + factor x offset, one factor for the zone (GordianXI
+    /// ZoneWind, after xi-tools docs/zone/format.md). Null for meshes that do not sway.</summary>
+    public float[]? WindOffsets { get; init; }
+
+    /// <summary>A free vertex attribute, 4 floats per vertex, passed to the shader as CUSTOM0 (the batched zone mesh
+    /// puts each vertex's world wind offset and its placement's wind phase here). Null when unused.</summary>
+    public float[]? Custom0 { get; init; }
+    /// Zone meshes in the retail look: the point lights that reach each vertex, four 1-based slots in the zone's light
+    /// table per vertex (0 none), from the placement's own light references (XiLighting.TerrainShader).
+    public float[]? Custom1 { get; init; }
+
     /// <summary>Triangle-list indices into the vertex arrays.</summary>
     public required int[] Indices { get; init; }
 

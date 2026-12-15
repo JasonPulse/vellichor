@@ -34,6 +34,8 @@ public partial class Main
         _graphicsVersion = Controls.ClientSettings.Version;
         bool modern = Controls.ClientSettings.GetInt("graphics.modern", 0) == 1;
         float P(string key, int def) => Controls.ClientSettings.GetInt(key, def) / 100f;
+        // Retail draws 2 x lit x texel and clamps, with no tone curve; its lit shaders (XiLighting) assume it.
+        _env.TonemapMode = modern ? Environment.ToneMapper.Filmic : Environment.ToneMapper.Linear;
         float ao = P("graphics.ao", 80), bloom = P("graphics.bloom", 30);
         _env.SsaoEnabled = modern && ao > 0;
         _env.SsaoIntensity = 2f * ao;     // Godot's default intensity is 2; xi-on-mac's 0.8 strength scales it

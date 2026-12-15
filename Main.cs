@@ -2586,13 +2586,13 @@ public partial class Main : Node3D
             _dat.ResolveFileId(LoadedZoneFileId()) is { } zonePath &&
             System.IO.File.Exists(zonePath))
         {
-            var keys = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(zonePath));
+            var table = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(zonePath));
             int matched = 0, tried = 0;
             foreach (int h in new[] { 0, 6, 12, 18 })
             {
                 ws.GameTime = (uint)(h * 144); ws.GameTimeRecvMs = ws.NowMs; _sky.Update(ws);
-                var want = Vellichor.Dat.ZoneLighting.At(keys, h);
-                var wantH = new Color(want.Horizon.R / 255f, want.Horizon.G / 255f, want.Horizon.B / 255f);
+                var want = table.At(h, _sky.Weather)!.Slices[0].Color;
+                var wantH = new Color(want.X, want.Y, want.Z);
                 tried++;
                 if (_sky.SkyHorizon.IsEqualApprox(wantH)) matched++;
                 else GD.Print($"[skytest] {h:00}:00 horizon {_sky.SkyHorizon} != table {wantH}");
@@ -2611,15 +2611,20 @@ public partial class Main : Node3D
         GD.Print(noonE > _sky.SunEnergy * 3f && noonP < _sky.SunPitchDeg
             ? $"[skytest] PASS noon brighter and higher than midnight ({noonE:0.00} vs {_sky.SunEnergy:0.00})"
             : $"[skytest] FAIL noon {noonE:0.00}/{noonP:0.0} vs midnight {_sky.SunEnergy:0.00}/{_sky.SunPitchDeg:0.0}");
-        // What reads on the pre-lit terrain: with a table, the zone tint from its ambient (darker and bluer at
-        // night, never near black); without one, the post-process exposure curve.
+        // What lights the terrain: with a table, its lights (ambient plus sun plus moon, darker and bluer at night,
+        // never near black); without one, the post-process exposure curve.
         ws.GameTime = 12 * 144; ws.GameTimeRecvMs = ws.NowMs; _sky.Update(ws);
-        float noonX = _sky.Exposure, noonT = _sky.ZoneTint.Luminance;
+        float noonX = _sky.Exposure;
+        static float Sum(System.Numerics.Vector3 v) => v.X + v.Y + v.Z;
+        float noonL = _sky.Light is { } nl ? Sum(nl.Ambient) + Sum(nl.Sun) : 0f;
         ws.GameTime = 0; ws.GameTimeRecvMs = ws.NowMs; _sky.Update(ws);
-        if (_sky.UsingZoneLighting)
-            GD.Print(noonT > _sky.ZoneTint.Luminance * 1.2f && _sky.ZoneTint.Luminance > 0.35f && _sky.ZoneTint.B > _sky.ZoneTint.R
-                ? $"[skytest] PASS zone tint darkens and blues at night without going black ({noonT:0.00} -> {_sky.ZoneTint})"
-                : $"[skytest] FAIL zone tint noon {noonT:0.00} night {_sky.ZoneTint}");
+        if (_sky.UsingZoneLighting && _sky.Light is { } ml)
+        {
+            float nightL = Sum(ml.Ambient) + Sum(ml.Moon);
+            GD.Print(noonL > nightL * 1.2f && Sum(ml.Ambient) > 0.3f && ml.Ambient.Z > ml.Ambient.X
+                ? $"[skytest] PASS the zone's lights darken and blue at night without going black ({noonL:0.00} -> {nightL:0.00}, ambient {ml.Ambient})"
+                : $"[skytest] FAIL zone lights noon {noonL:0.00} night {nightL:0.00} ambient {ml.Ambient}");
+        }
         else
             GD.Print(noonX > _sky.Exposure * 2f
                 ? $"[skytest] PASS post-process exposure darkens at night ({noonX:0.00} -> {_sky.Exposure:0.00})"
@@ -2637,6 +2642,7 @@ public partial class Main : Node3D
         // Clear weather is no longer "no fog": a zone with a lighting table hazes the far field at its own
         // distance. So the thing to count is ids whose fog differs from the CLEAR baseline, not ids with any
         // fog at all, which would now be all of them and would prove nothing.
+        _sky.SkipFade();
         ws.Weather = 0; _sky.Update(ws);
         float clearFog = _sky.FogDensity;
         var seen = new System.Collections.Generic.HashSet<float>();
@@ -2650,7 +2656,11 @@ public partial class Main : Node3D
             GD.Print($"[skytest] weather {w,2} {Render.SkyDriver.Name(w),-14} fog={_sky.FogDensity:0.0000} " +
                      $"precip={(_sky.Precipitating ? _sky.PrecipAmount.ToString() : "off")}");
         }
-        GD.Print(wet >= 12 && seen.Count >= 8
+        // With the zone's table each weather takes the fog of its own keyframes, or of its category's (rain of the
+        // cloudy ones) when the zone authors none, so the distinct levels are as many as the zone authors weathers.
+        int authored = _sky.UsingZoneLighting && _dat?.ResolveFileId(LoadedZoneFileId()) is { } zp
+            ? Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(zp)).Weather.Count : 8;
+        GD.Print(wet >= 12 && seen.Count >= System.Math.Min(authored, 8) - 1
             ? $"[skytest] PASS {wet}/20 weather ids differ from the clear-weather baseline, {seen.Count} distinct fog levels"
             : $"[skytest] FAIL only {wet} weather ids do anything ({seen.Count} distinct)");
         ws.Weather = 0; _sky.Update(ws);
@@ -4875,25 +4885,37 @@ public partial class Main : Node3D
         string? full = _dat?.ResolveFileId(Vellichor.Render.ZoneCatalog.FileIdFor(zoneId));
         if (full is null || !System.IO.File.Exists(full)) { GD.Print($"[lighttest] zone {zoneId} has no DAT"); return; }
 
-        var keys = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(full));
-        GD.Print($"[lighttest] zone {zoneId} ({Vellichor.Render.ZoneCatalog.NameFor(zoneId) ?? "?"}) has {keys.Count} keys");
-        foreach (var k in keys)
-            GD.Print($"[lighttest]   {k.Minutes / 60:00}:{k.Minutes % 60:00} sun={k.Sun} amb={k.Ambient} " +
-                     $"fog={k.Fog} far={k.FogFar:0} horizon={k.Horizon} zenith={k.Zenith}");
-        Check(keys.Count >= 4, $"the zone carries a usable table ({keys.Count} keys)");
-        if (keys.Count == 0) { GD.Print("[lighttest] DONE"); return; }
+        var table = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(full));
+        GD.Print($"[lighttest] zone {zoneId} ({Vellichor.Render.ZoneCatalog.NameFor(zoneId) ?? "?"}) has {table.Count} keys over " +
+                 string.Join(" ", System.Linq.Enumerable.Select(table.Weather, w => $"{w.Key}({w.Value.Count})")));
+        if (table.Weather.TryGetValue("fine", out var fine))
+            foreach (var k in fine)
+                GD.Print($"[lighttest]   fine {k.Minutes / 60:00}:{k.Minutes % 60:00} terrain sun={k.TerrainSun} amb={k.TerrainAmbient} " +
+                         $"fog={k.TerrainFog} {k.TerrainFogStart:0}-{k.TerrainFogEnd:0} horizon={k.Slices[0].Color} zenith={k.Slices[7].Color}");
+        Check(table.Count >= 4, $"the zone carries a usable table ({table.Count} keys)");
+        if (table.Count == 0) { GD.Print("[lighttest] DONE"); return; }
 
-        var midnight = Vellichor.Dat.ZoneLighting.At(keys, 0f);
-        var noon = Vellichor.Dat.ZoneLighting.At(keys, 12f);
-        var dawn = Vellichor.Dat.ZoneLighting.At(keys, 6f);
-        Check(midnight.Sun is { R: 0, G: 0, B: 0 }, $"the sun is black at midnight (got {midnight.Sun})");
-        Check(noon.Sun.R > 150 && noon.Sun.G > 150, $"the sun is bright at noon (got {noon.Sun})");
-        Check(dawn.Fog.R > dawn.Fog.B, $"dawn fog is warm, red over blue (got {dawn.Fog})");
-        Check(noon.Zenith.B > noon.Zenith.R, $"the noon zenith is blue (got {noon.Zenith})");
-        Check(noon.Horizon.B > midnight.Horizon.B, $"the horizon is brighter at noon than at midnight ({noon.Horizon} vs {midnight.Horizon})");
+        var midnight = table.At(0f, 0)!;
+        var noon = table.At(12f, 0)!;
+        var dawn = table.At(6f, 0)!;
+        Check(midnight.TerrainSun == System.Numerics.Vector3.Zero, $"the sun is black at midnight (got {midnight.TerrainSun})");
+        Check(noon.TerrainSun.X > 0.59f && noon.TerrainSun.Y > 0.59f, $"the sun is bright at noon (got {noon.TerrainSun})");
+        Check(dawn.TerrainFog.X > dawn.TerrainFog.Z, $"dawn fog is warm, red over blue (got {dawn.TerrainFog})");
+        Check(noon.Slices[7].Color.Z > noon.Slices[7].Color.X, $"the noon zenith is blue (got {noon.Slices[7].Color})");
+        Check(noon.Slices[0].Color.Z > midnight.Slices[0].Color.Z, $"the horizon is brighter at noon than at midnight ({noon.Slices[0].Color} vs {midnight.Slices[0].Color})");
+        // The weather's own keyframes: a mist hour has a nearer fog than the fine one, where the zone authors mist.
+        if (table.Weather.ContainsKey("mist"))
+        {
+            var mist = table.At(12f, (int)Render.SkyDriver.W.Fog)!;
+            Check(mist.TerrainFogEnd < noon.TerrainFogEnd, $"fog weather closes the fog in ({mist.TerrainFogEnd:0} vs {noon.TerrainFogEnd:0} yalms)");
+        }
+        // A weather the zone does not author falls back to its category (rain to the cloudy keyframes).
+        if (table.Weather.ContainsKey("clod") && !table.Weather.ContainsKey("rain"))
+            Check(table.At(12f, (int)Render.SkyDriver.W.Rain)!.TerrainFogEnd == table.At(12f, (int)Render.SkyDriver.W.Clouds)!.TerrainFogEnd,
+                  "rain borrows the cloudy keyframes when the zone has none of its own");
 
         // Blending has to wrap through midnight rather than clamping to the last key of the day.
-        var late = Vellichor.Dat.ZoneLighting.At(keys, 23f);
+        var late = table.At(23f, 0)!;
         Check(late.Minutes == 23 * 60, "23:00 resolves rather than falling over the end of the table");
 
         GD.Print(fails == 0 ? "[lighttest] PASS all checks" : $"[lighttest] FAIL {fails} check(s)");
@@ -7560,10 +7582,10 @@ public partial class Main : Node3D
         // not an approximation. A zone without one falls back to the generic curve.
         if (_sky is not null)
         {
-            var tint = new System.Collections.Generic.List<StandardMaterial3D>();
+            var tint = new System.Collections.Generic.List<Material>();
             if (zone.HasMeta(ZoneLoader.TintMaterialsMeta))
                 foreach (var v in zone.GetMeta(ZoneLoader.TintMaterialsMeta).AsGodotArray())
-                    if (v.AsGodotObject() is StandardMaterial3D sm) tint.Add(sm);
+                    if (v.AsGodotObject() is Material sm) tint.Add(sm);
             _sky.SetZoneMaterials(tint);
             var zl = new System.Collections.Generic.List<OmniLight3D>();
             if (zone.HasMeta(ZoneLoader.PointLightsMeta))
@@ -7573,10 +7595,10 @@ public partial class Main : Node3D
             _sky.Indoors = mogHouse != 0;
             try
             {
-                var keys = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(full));
-                _sky.SetZoneLighting(keys);
-                _sky.Indoors = mogHouse != 0 || Vellichor.Dat.ZoneLighting.IsIndoors(keys);
-                if (keys.Count > 0) GD.Print($"[sky] zone {useId} carries {keys.Count} lighting keys{(_sky.Indoors ? ", indoors" : "")}");
+                var table = Vellichor.Dat.ZoneLighting.Decode(System.IO.File.ReadAllBytes(full));
+                _sky.SetZoneLighting(table);
+                _sky.Indoors = mogHouse != 0 || table.IndoorOnly;
+                if (table.Count > 0) GD.Print($"[sky] zone {useId} carries {table.Count} lighting keys over {table.Weather.Count} weathers{(_sky.Indoors ? ", indoors" : "")}");
             }
             catch (System.Exception e) { GD.Print($"[sky] zone {useId} lighting: {e.GetType().Name}"); _sky.SetZoneLighting(null); }
         }
@@ -7904,7 +7926,7 @@ public partial class Main : Node3D
                     {
                         _autoHomepointed = true;
                         _bridge.Homepoint(wsd.MyId, wsd.MyIndex);
-                        GD.Print("[autoengage] dead at login: returning to the home point");
+                        GD.Print("[autoengage] dead: returning to the home point");
                     }
                     // The mob we were fighting died or left: drop it for the session and pick the next one.
                     // Staying on it kept the harness attacking the corpse ("You cannot attack that target").

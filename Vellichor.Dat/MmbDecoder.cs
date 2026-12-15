@@ -88,9 +88,16 @@ public static class MmbDecoder
                 var uv = new float[vertexCount * 2];
                 var col = new float[vertexCount * 3];
                 var alpha = new float[vertexCount];
+                var wind = wide ? new float[vertexCount * 3] : null;
+                bool anyWind = false;
                 for (int v = 0; v < vertexCount; v++)
                 {
                     int vo = vStart + v * stride;
+                    if (wind is not null)
+                    {
+                        wind[v * 3] = Bin.F32(p, vo + 0x0C); wind[v * 3 + 1] = Bin.F32(p, vo + 0x10); wind[v * 3 + 2] = Bin.F32(p, vo + 0x14);
+                        anyWind |= wind[v * 3] != 0 || wind[v * 3 + 1] != 0 || wind[v * 3 + 2] != 0;
+                    }
                     alpha[v] = p[vo + colorOff + 3] / 255f;
                     col[v * 3] = p[vo + colorOff + 2] / 255f;
                     col[v * 3 + 1] = p[vo + colorOff + 1] / 255f;
@@ -112,6 +119,7 @@ public static class MmbDecoder
                     Uvs = uv,
                     Colors = col,
                     Alphas = alpha,
+                    WindOffsets = anyWind ? wind : null,
                     Indices = ToTriangles(p, idxStart, indexCount, strip),
                     TextureId = texId,
                     Blending = Bin.U16(p, mp + 0x12),

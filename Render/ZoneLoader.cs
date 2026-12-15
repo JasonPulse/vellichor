@@ -23,13 +23,105 @@ public static class ZoneLoader
 
     /// A zone surface's material: texture times baked vertex colour, alpha off, a test, or a blend by the MMB's
     /// flags.
+    /// The wind sway every swaying zone mesh shares (GordianXI ZoneWind, MIT, fitted to retail video of the Valkurm palms):
+    /// a 5.15 s gust cycle, four harmonics, leaning 0.54 of the authored offset at most, each placement at its own phase.
+    private const string WindFunction = @"
+float zone_wind(float phase) {
+    float a = 6.28318530718 * phase;
+    float f = 0.5811
+        + (-0.3292) * cos(a) + (0.0804) * sin(a)
+        + (-0.2476) * cos(2.0 * a) + (-0.049) * sin(2.0 * a)
+        + (0.0147) * cos(3.0 * a) + (0.0719) * sin(3.0 * a)
+        + (-0.0191) * cos(4.0 * a) + (-0.0495) * sin(4.0 * a);
+    return 0.54 * clamp(f, 0.0, 1.0);
+}";
+
+    /// A placement's point in the wind cycle, 0 to 1: a hash of its position to the hundredth of a yalm (GordianXI
+    /// ZoneWind.PlacementPhase; provisional there too, since which tree gets which phase in retail is not known).
+    public static float WindPhase(float x, float y, float z)
+    {
+        unchecked
+        {
+            uint h = 2166136261u;
+            foreach (float v in new[] { x, y, z })
+            {
+                h = (h ^ (uint)(int)System.MathF.Round(v * 100f)) * 16777619u;
+                h ^= h >> 15;
+            }
+            h *= 0x2C1B3C6Du;
+            h ^= h >> 12;
+            return (h >> 8) / 16777216f;
+        }
+    }
+
+    private static readonly Dictionary<(int blend, bool unlit, bool doubleSided), Shader> WindShaders = new();
+    /// Diagnosis hook: VELLICHOR_WIND=<scale> multiplies the sway (10 makes it obvious in a still); 0 draws swaying
+    /// meshes with the plain surface material, for A/B renders.
+    private static readonly float WindScale = float.TryParse(System.Environment.GetEnvironmentVariable("VELLICHOR_WIND"),
+        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var ws) ? ws : 1f;
+    private static readonly bool WindOn = WindScale != 0f;
+
+    /// The surface material for a swaying mesh: what SurfaceMaterial draws (texture x baked vertex colour in sRGB x the
+    /// sky's tint, the same alpha test or blend and culling), plus the sway: VERTEX += CUSTOM0.xyz x the wind factor at
+    /// the placement's phase (CUSTOM0.w). The sky sets "albedo_color" as it sets AlbedoColor on the others.
+    public static ShaderMaterial WindMaterial(Texture2D tex, bool alpha, int mult, bool unlit, bool doubleSided, bool lights = false)
+    {
+        bool blendMode = alpha && (mult & 8) != 0;
+        int blend = !alpha ? 0 : blendMode ? 2 : 1;
+        if (unlit) return RetailMaterial(tex, blend, mult, doubleSided, true, lights);
+        if (!WindShaders.TryGetValue((blend, unlit, doubleSided), out var shader))
+        {
+            var modes = new List<string> { doubleSided ? "cull_disabled" : "cull_back" };
+            if (unlit) modes.Add("unshaded");
+            if (blend == 2) modes.Add("depth_prepass_alpha");
+            string code = "shader_type spatial;\nrender_mode " + string.Join(", ", modes) + ";\n"
+                + "uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic, repeat_enable;\n"
+                + "uniform vec4 albedo_color : source_color = vec4(1.0);\n"
+                + "uniform float alpha_scissor = 0.5;\n"
+                + "uniform float wind_scale = 1.0;\n"
+                + WindFunction + "\n"
+                + "float to_linear(float c) { return c < 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }\n"
+                + "void vertex() { VERTEX += CUSTOM0.xyz * wind_scale * zone_wind(fract(TIME / 5.15 + CUSTOM0.w)); }\n"
+                + "void fragment() {\n"
+                + "    vec4 t = texture(albedo_tex, UV);\n"
+                + "    vec3 vc = vec3(to_linear(COLOR.r), to_linear(COLOR.g), to_linear(COLOR.b));\n"
+                + "    ALBEDO = t.rgb * vc * albedo_color.rgb;\n"
+                + (blend == 0 ? "" : "    ALPHA = t.a * albedo_color.a;\n")
+                + (blend == 1 ? "    ALPHA_SCISSOR_THRESHOLD = alpha_scissor;\n" : "")
+                + "}\n";
+            WindShaders[(blend, unlit, doubleSided)] = shader = new Shader { Code = code };
+        }
+        var m = new ShaderMaterial { Shader = shader };
+        m.SetShaderParameter("albedo_tex", tex);
+        m.SetShaderParameter("alpha_scissor", blend == 1 ? 0.1f / mult : 0.5f);
+        m.SetShaderParameter("wind_scale", WindScale);
+        return m;
+    }
+
     /// How a single-sided zone submesh culls. Our triangles reach Godot with the game's winding preserved through two
     /// axis flips, so the game's front face is Godot's front face.
     public const BaseMaterial3D.CullModeEnum SingleSidedCull = BaseMaterial3D.CullModeEnum.Back;
 
-    public static StandardMaterial3D SurfaceMaterial(Texture2D tex, bool alpha, int mult, bool unlit, bool doubleSided = true)
+    /// The retail look's zone surface: lit per vertex from the zone's own light table (XiLighting).
+    private static ShaderMaterial RetailMaterial(Texture2D tex, int blend, int mult, bool doubleSided, bool wind, bool lights)
+    {
+        var m = new ShaderMaterial { Shader = XiLighting.TerrainShader(blend, doubleSided, wind, lights, WindFunction) };
+        m.SetShaderParameter("albedo_tex", tex);
+        m.SetShaderParameter("alpha_scissor", blend == 1 ? 0.1f / mult : 0.5f);
+        if (wind) m.SetShaderParameter("wind_scale", WindScale);
+        return m;
+    }
+
+    /// How much the baked vertex colour is scaled when it is stored. The retail shader does the game's modulate-2x
+    /// itself, after lighting, so it takes the colour as stored; Godot's own materials take it at twice its value
+    /// (0x80 is 1.0), as the game applies it.
+    public static float VertexColorScale(bool unlit) => unlit ? 1f : 2f;
+
+    /// lights: the mesh carries point-light slots in CUSTOM1 (zone batches and moving parts; not ships).
+    public static Material SurfaceMaterial(Texture2D tex, bool alpha, int mult, bool unlit, bool doubleSided = true, bool lights = false)
     {
         bool blend = alpha && (mult & 8) != 0;
+        if (unlit) return RetailMaterial(tex, !alpha ? 0 : blend ? 2 : 1, mult, doubleSided, false, lights);
         return new StandardMaterial3D
         {
             AlbedoTexture = tex,
@@ -118,6 +210,7 @@ public static class ZoneLoader
         // should be"). Modern mode keeps per-pixel shading for its lights and shadows.
         bool unlit = System.Environment.GetEnvironmentVariable("VELLICHOR_UNLIT") != null
                      || Vellichor.Controls.ClientSettings.GetInt("graphics.modern", 0) == 0;
+        float colorScale = VertexColorScale(unlit);
 
         // Decode IMG (0x20) textures and build one material per texture id. Also pick the
         // biggest bright texture as a grass proxy for the collision-ground fill.
@@ -128,7 +221,7 @@ public static class ZoneLoader
         // AlphaMultiplier), following galkareeve's map viewer: opaque, alpha-tested at 0.1 after the
         // multiplier, or blended when the multiplier has bit 8.
         var texImage = new Dictionary<string, Texture2D>();
-        var texMat = new Dictionary<(string tex, bool alpha, int mult, bool twoSided), StandardMaterial3D>();
+        var texMat = new Dictionary<(string tex, bool alpha, int mult, bool twoSided), Material>();
         // Diagnosis (VELLICHOR_BLENDDIAG=1): each texture's clear-texel fraction and the blending values of
         // the meshes that draw it, to read what the MMB field means against what renders.
         var texClear = new Dictionary<string, double>();
@@ -176,14 +269,14 @@ public static class ZoneLoader
         // so the number says whether the zone is missing textures or merely missing a few ids.
         int fellBack = 0; int untexturedVerts = 0; int totalVerts = 0;
         var missedIds = new HashSet<string>();
-        StandardMaterial3D MatFor(string? tex, bool alpha, int mult, bool twoSided)
+        Material MatFor(string? tex, bool alpha, int mult, bool twoSided)
         {
             if (tex != null && texImage.TryGetValue(tex, out var itex))
             {
                 if (!alpha) mult = 1;
                 if (!texMat.TryGetValue((tex, alpha, mult, twoSided), out var m))
                 {
-                    texMat[(tex, alpha, mult, twoSided)] = m = SurfaceMaterial(itex, alpha, mult, unlit, twoSided);
+                    texMat[(tex, alpha, mult, twoSided)] = m = SurfaceMaterial(itex, alpha, mult, unlit, twoSided, lights: true);
                 }
                 return m;
             }
@@ -197,14 +290,39 @@ public static class ZoneLoader
         // abs, so heights are exactly right and negative-scale tiles contour correctly), then
         // ONE Y-flip to Godot. Accumulate per texture; normals are computed from the final
         // geometry so lighting is always correct regardless of any per-instance reflection.
-        var acc = new Dictionary<(string? tex, bool alpha, int mult, bool twoSided), (List<float> pos, List<float> uv, List<int> idx, List<float> col)>();
-        (List<float> pos, List<float> uv, List<int> idx, List<float> col) AccFor(string? t, bool alpha, int mult, bool twoSided)
+        // Swaying meshes (MeshData.WindOffsets) batch apart: their wind offset and phase ride along as CUSTOM0.
+        // Normals are the meshes' own, carried through the placement (nrm), when every mesh in the batch has them.
+        // In the retail look each vertex also carries its placement's point-light slots (lit, CUSTOM1).
+        var acc = new Dictionary<(string? tex, bool alpha, int mult, bool twoSided, bool sway), (List<float> pos, List<float> uv, List<int> idx, List<float> col, List<float> wind, List<float> nrm, List<float> lit)>();
+        (List<float> pos, List<float> uv, List<int> idx, List<float> col, List<float> wind, List<float> nrm, List<float> lit) AccFor(string? t, bool alpha, int mult, bool twoSided, bool sway = false)
         {
-            if (!acc.TryGetValue((t, alpha, mult, twoSided), out var a)) { a = (new(), new(), new(), new()); acc[(t, alpha, mult, twoSided)] = a; }
+            if (!acc.TryGetValue((t, alpha, mult, twoSided, sway), out var a)) { a = (new(), new(), new(), new(), new(), new(), new()); acc[(t, alpha, mult, twoSided, sway)] = a; }
             return a;
         }
 
-        int placed = 0, missing = 0;
+        // Point lights by generator name, numbered in the order placements first reference them (1-based, 0 none).
+        var lightSlot = new Dictionary<string, int>(System.StringComparer.Ordinal);
+        float[] SlotsFor(MzbInstance inst)
+        {
+            var slots = new float[4];
+            // Bit 0: no point lights. Bit 1: point lights only in an interior's DAT, and this is a zone's own DAT.
+            if (!unlit || inst.Lights is null || (inst.LightFlags & 3) != 0) return slots;
+            for (int k = 0; k < inst.Lights.Length && k < 4; k++)
+            {
+                if (!lightSlot.TryGetValue(inst.Lights[k], out int sl))
+                {
+                    if (lightSlot.Count >= XiLighting.MaxPointLights) continue;
+                    lightSlot[inst.Lights[k]] = sl = lightSlot.Count + 1;
+                }
+                slots[k] = sl;
+            }
+            return slots;
+        }
+
+        int placed = 0, missing = 0, proxies = 0, swayVerts = 0;
+        int litPlacements = 0, flaggedOff = 0;
+        float maxWind = 0f;
+        var windMat = new Dictionary<(string tex, bool alpha, int mult, bool twoSided), ShaderMaterial>();
         var waterIds = new HashSet<string>();
         var riverIds = new HashSet<string>();
         int waterPlaced = 0;
@@ -227,6 +345,8 @@ public static class ZoneLoader
                 // Diagnosis: VELLICHOR_INSTDIAG=1 lists every placement (small zones only; a town has thousands).
                 if (System.Environment.GetEnvironmentVariable("VELLICHOR_INSTDIAG") == "1")
                     Godot.GD.Print($"[inst] '{inst.Id}' pos ({inst.PosX:F1},{inst.PosY:F1},{inst.PosZ:F1}) scale ({inst.ScaleX:F2},{inst.ScaleY:F2},{inst.ScaleZ:F2}) mesh {(meshesById.ContainsKey(inst.Id) ? "found" : "MISSING")}");
+                // A collision-only proxy (own draw distance exactly 1.0) is never drawn by retail.
+                if (inst.CollisionProxy) { proxies++; continue; }
                 if (!meshesById.TryGetValue(inst.Id, out var meshList)) { missing++; continue; }
                 // Doors, gates and lifts move, so they stay out of the merged batches (ZoneElements).
                 if (inst.Element.Length > 0) { elementInsts.Add((inst, meshList)); placed++; continue; }
@@ -241,22 +361,42 @@ public static class ZoneLoader
                 // vs retail) and Y (Y-down -> Godot Y-up). Two flips preserve winding parity, so reverse
                 // when fbasis itself is a reflection, keeping baked triangles consistent for normals.
                 bool reverse = fbasis.Determinant() < 0;
+                var instSlots = SlotsFor(inst);
+                if (instSlots[0] > 0) litPlacements++;
+                else if (inst.Lights is not null) flaggedOff++;
+                // A placement flattened to zero scale on an axis has no inverse; its normals keep the rotation alone.
+                var nbasis = System.Math.Abs(fbasis.Determinant()) > 1e-12f ? fbasis.Inverse().Transposed() : rot;
                 foreach (var md in meshList)
                 {
                     if (md.TextureId is { } tb) { if (!texBlend.TryGetValue(tb, out var set)) texBlend[tb] = set = new(); set.Add(md.Blending); }
                     // Water batches by its own texture too, so each draws it over the water shader (WaterMaterial).
                     var a = waterIds.Contains(inst.Id) ? AccFor(WaterKey + WaterTexSep + (md.TextureId ?? ""), false, 1, true)
-                          : AccFor(md.TextureId, md.UsesAlpha, md.UsesAlpha ? md.AlphaMultiplier : 1, md.DoubleSided);
+                          : AccFor(md.TextureId, md.UsesAlpha, md.UsesAlpha ? md.AlphaMultiplier : 1, md.DoubleSided, md.WindOffsets is not null && WindOn);
+                    bool sway = md.WindOffsets is not null && WindOn && !waterIds.Contains(inst.Id);
+                    float windPhase = sway ? WindPhase(inst.PosX, inst.PosY, inst.PosZ) : 0f;
                     int baseIdx = a.pos.Count / 3;
                     for (int v = 0; v < md.VertexCount; v++)
                     {
                         var wf = xform * new Vector3(md.Positions[v * 3], md.Positions[v * 3 + 1], md.Positions[v * 3 + 2]);
                         float wx = -wf.X, wy = -wf.Y, wz = wf.Z; // negate X (un-mirror) + Y (up)
                         a.pos.Add(wx); a.pos.Add(wy); a.pos.Add(wz);
+                        if (md.Normals is { Length: > 0 } && md.Normals.Length >= (v + 1) * 3)
+                        {
+                            // A normal goes through the inverse transpose of the placement, then the same X / Y flip.
+                            var wn = (nbasis * new Vector3(md.Normals[v * 3], md.Normals[v * 3 + 1], md.Normals[v * 3 + 2])).Normalized();
+                            a.nrm.Add(-wn.X); a.nrm.Add(-wn.Y); a.nrm.Add(wn.Z);
+                        }
                         a.uv.Add(md.Uvs is { Length: > 0 } ? md.Uvs[v * 2] : 0);
                         a.uv.Add(md.Uvs is { Length: > 0 } ? md.Uvs[v * 2 + 1] : 0);
-                        // Baked lighting at twice its stored value, as the game applies it (0x80 is 1.0).
-                        for (int k = 0; k < 3; k++) a.col.Add(md.Colors is { Length: > 0 } ? md.Colors[v * 3 + k] * 2f : 1f);
+                        for (int k = 0; k < 3; k++) a.col.Add(md.Colors is { Length: > 0 } ? md.Colors[v * 3 + k] * colorScale : 0.5f * colorScale);
+                        if (unlit) a.lit.AddRange(instSlots);
+                        if (sway)
+                        {
+                            // The offset is a direction: the placement's rotation and scale, then the same X / Y flip.
+                            var wo = fbasis * new Vector3(md.WindOffsets![v * 3], md.WindOffsets[v * 3 + 1], md.WindOffsets[v * 3 + 2]);
+                            a.wind.Add(-wo.X); a.wind.Add(-wo.Y); a.wind.Add(wo.Z); a.wind.Add(windPhase);
+                            maxWind = System.Math.Max(maxWind, wo.Length());
+                        }
                         if (wx < min.X) min.X = wx; if (wy < min.Y) min.Y = wy; if (wz < min.Z) min.Z = wz;
                         if (wx > max.X) max.X = wx; if (wy > max.Y) max.Y = wy; if (wz > max.Z) max.Z = wz;
                     }
@@ -280,10 +420,12 @@ public static class ZoneLoader
         // found yet, so they keep the plane.
         if (riverWater) root.AddChild(new Node3D { Name = WaterNodeName });
         // Water-directory generators that draw effect meshes or sprites run in place.
+        if (unlit) GD.Print($"[zone] {litPlacements} placements take point lights, {flaggedOff} reference lights but opt out");
+        EffectData? eff = null;
         if (effectGens.Count > 0)
         {
             // The zone's textures are decoded above already; decoding them again here cost ~45 ms per zone load.
-            var eff = EffectDecoder.Decode(data, textures: false);
+            eff = EffectDecoder.Decode(data, textures: false);
             var byId = new Dictionary<string, Texture2D>();
             foreach (var (id, t) in texImage) byId.TryAdd(id.Trim(), t);
             var flip = Vellichor.Render.EffectPlayer.Flipped();
@@ -333,28 +475,41 @@ public static class ZoneLoader
             if (running > 0 || sounds > 0) root.AddChild(flip);
             GD.Print($"[zone] {running} of {effectGens.Count} water and ambient generators running as effects");
         }
+        if (unlit)
+        {
+            float pointScale = Vellichor.Controls.ClientSettings.GetInt("graphics.point_lights", 100) / 100f;
+            SetRetailPointLights(pointScale > 0f ? LightGenerators(chunks, data) : new List<EffectGenerator>(),
+                                 lightSlot.Count > 0 ? eff ??= EffectDecoder.Decode(data, textures: false) : null, lightSlot, pointScale);
+        }
         if (System.Environment.GetEnvironmentVariable("VELLICHOR_BLENDDIAG") == "1")
             foreach (var (t, set) in texBlend)
                 GD.Print($"[blenddiag] {t} clear={(texClear.TryGetValue(t, out var cf) ? cf : -1):0.00} blending={string.Join(",", System.Linq.Enumerable.Select(set, b => b.ToString("X4")))}");
         double effectMs = sw.Elapsed.TotalMilliseconds;
         // One mesh per texture with normals computed from the baked world geometry.
-        foreach (var ((tex, alpha, mult, twoSided), a) in acc)
+        foreach (var ((tex, alpha, mult, twoSided, sway), a) in acc)
         {
             if (a.pos.Count == 0) continue;
             totalVerts += a.pos.Count / 3;
             var md = new MeshData
             {
                 Positions = a.pos.ToArray(),
-                Normals = Vellichor.Dat.MeshNormals.Smooth(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(a.pos),
+                Normals = a.nrm.Count == a.pos.Count ? a.nrm.ToArray()
+                        : Vellichor.Dat.MeshNormals.Smooth(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(a.pos),
                                                            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(a.idx)),
                 Uvs = a.uv.ToArray(),
                 Colors = a.col.ToArray(),
                 Indices = a.idx.ToArray(),
+                Custom0 = sway && a.wind.Count == a.pos.Count / 3 * 4 ? a.wind.ToArray() : null,
+                Custom1 = unlit && a.lit.Count == a.pos.Count / 3 * 4 ? a.lit.ToArray() : null,
             };
             bool water = tex is not null && tex.StartsWith(WaterKey);
             Material chosen = water
                 ? WaterMaterial(texImage.TryGetValue(tex![(tex.IndexOf(WaterTexSep) + 1)..], out var wt) ? wt : null)
+                : sway && md.Custom0 is not null && tex is not null && texImage.TryGetValue(tex, out var stex)
+                    ? (windMat.TryGetValue((tex, alpha, mult, twoSided), out var wm) ? wm
+                       : windMat[(tex, alpha, mult, twoSided)] = WindMaterial(stex, alpha, alpha ? mult : 1, unlit, twoSided, lights: true))
                 : MatFor(tex, alpha, mult, twoSided);
+            if (sway && md.Custom0 is not null) swayVerts += a.pos.Count / 3;
             // The untextured bucket is ONE surface holding every mesh with no texture id, so the surface
             // count alone hides how much of the zone it covers. Record its size.
             if (ReferenceEquals(chosen, mat)) untexturedVerts += a.pos.Count / 3;
@@ -364,6 +519,7 @@ public static class ZoneLoader
         // The zone's surface materials, for SkyDriver to tint by the hour.
         var tintable = new Godot.Collections.Array();
         foreach (var m in texMat.Values) tintable.Add(m);
+        foreach (var m in windMat.Values) tintable.Add(m);
         root.SetMeta(TintMaterialsMeta, tintable);
         if (elementInsts.Count > 0)
         {
@@ -371,13 +527,16 @@ public static class ZoneLoader
             foreach (var (inst, meshList) in elementInsts)
             {
                 var node = new Node3D { Name = inst.Element };
+                var elemSlots = SlotsFor(inst);
                 foreach (var md in meshList)
                 {
-                    // Baked lighting at twice its stored value, as for the merged scenery.
+                    // Baked lighting scaled as for the merged scenery.
                     var lit = new MeshData
                     {
                         Positions = md.Positions, Normals = md.Normals, Uvs = md.Uvs, Indices = md.Indices,
-                        Colors = md.Colors is { Length: > 0 } ? System.Array.ConvertAll(md.Colors, c => c * 2f) : null,
+                        Colors = md.Colors is { Length: > 0 } ? System.Array.ConvertAll(md.Colors, c => c * colorScale)
+                                 : System.Linq.Enumerable.Repeat(0.5f * colorScale, md.VertexCount * 3).ToArray(),
+                        Custom1 = unlit ? System.Linq.Enumerable.Range(0, md.VertexCount).SelectMany(_ => elemSlots).ToArray() : null,
                     };
                     node.AddChild(new MeshInstance3D
                     {
@@ -479,7 +638,7 @@ public static class ZoneLoader
                  $"(read {readMs:0}, decode {decodeMs:0}, textures {texMs - readMs - decodeMs:0}, placement {placeMs - texMs:0}, " +
                  $"effects {effectMs - placeMs:0}, meshes {meshMs - effectMs:0}, rest {sw.Elapsed.TotalMilliseconds - meshMs:0}): " +
                  $"{meshesById.Count} MMB ids / {models} meshes, " +
-                 $"{texImage.Count} textures, {placed} instances placed ({waterPlaced} water), {missing} unresolved, " +
+                 $"{texImage.Count} textures, {placed} instances placed ({waterPlaced} water), {missing} unresolved, {proxies} collision proxies skipped, {swayVerts:N0} swaying verts (largest offset {maxWind:0.00}), " +
                  $"{(fillEnabled ? $"{collVerts:N0} collision-ground verts." : "collision fill off (VELLICHOR_FILL).")}" +
                  $" | tex chunks={texChunks} decoded={texImage.Count} threw={texThrew} null={texNull} dupe={texDupe}" +
                  $" | {fillBounds}" +
@@ -611,6 +770,66 @@ public static class ZoneLoader
             m.SetShaderParameter("sun_dir", toSun.Normalized());
             m.SetShaderParameter("sun_color", new Vector3(c.R, c.G, c.B));
         }
+    }
+
+    /// Every point-light generator (drawable type 0x47) in the zone DAT, wherever it sits: Windurst Woods keeps them
+    /// under effe/poin, Mhaura under mode/pl. A light under a weather directory runs only in that weather, so those stay
+    /// out until weather-scoped generators are handled.
+    private static List<EffectGenerator> LightGenerators(List<DatChunk> chunks, byte[] data)
+    {
+        var list = new List<EffectGenerator>();
+        var dirs = new List<string>();
+        foreach (var c in chunks)
+        {
+            if (c.Type == 0x01) { dirs.Add(c.Name.Trim().ToLowerInvariant()); continue; }
+            if (c.Type == 0x00) { if (dirs.Count > 0) dirs.RemoveAt(dirs.Count - 1); continue; }
+            if (c.Type != 0x05 || dirs.Contains("weat")) continue;
+            var g = EffectDecoder.Generator(c.Name, data[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)], string.Join("/", dirs));
+            if (g.DrawType == 0x47) list.Add(g);
+        }
+        return list;
+    }
+
+    /// The retail look's point lights: each light the placements reference, from its 0x47 generator. Op 0x16 is the
+    /// colour (bytes over 128, 0x80 neutral), op 0x58 the range, theta (power), range multiplier and theta multiplier
+    /// (stored as x, applied as 2^x, or 1 + x between -1 and 0), op 0x6C binds the clock curve update op 0x49 sets the
+    /// theta from (Windurst Woods' "tilt": 5 at night, 0 by day). GordianXI lighting.md #428.
+    /// scale is retail's point-light setting (graphics.point_lights, 100 = as authored; 0 none).
+    private static void SetRetailPointLights(List<EffectGenerator> gens, EffectData? eff, Dictionary<string, int> slots, float scale)
+    {
+        static float Mult(float x) => x >= 0f ? Mathf.Pow(2f, x) : x >= -1f ? 1f + x : 0f;
+        var lights = new List<XiLighting.PointLight>();
+        int found = 0, missingGen = 0, incomplete = 0;
+        foreach (var (name, slot) in slots)
+        {
+            // A three-character name's fourth byte is a null, which the chunk walker prints as '.' ("253."), where the
+            // light table stops at the null ("253", Castle Zvahl Baileys).
+            var g = gens.FirstOrDefault(x => x.DrawType == 0x47 && x.Name.TrimEnd('.', ' ') == name);
+            if (g is null) { missingGen++; continue; }
+            uint? colour = null; float range = 0f, theta = 0f, rm = 1f, tm = 1f; float[]? curve = null;
+            foreach (var op in g.Init)
+            {
+                if (op.Op == 0x16 && op.Words.Length > 0) colour = op.Words[0];
+                if (op.Op == 0x58 && op.Words.Length > 1)
+                {
+                    range = op.F(0); theta = op.F(1);
+                    if (op.Words.Length > 3) { rm = Mult(op.F(2)); tm = Mult(op.F(3)); }
+                }
+                if (op.Op == 0x6C && op.Words.Length > 1)
+                {
+                    string cname = System.Text.Encoding.ASCII.GetString(System.BitConverter.GetBytes(op.Words[1])).TrimEnd('\0', ' ');
+                    eff?.Curves.TryGetValue(cname, out curve);
+                }
+            }
+            if (colour is not { } c || range <= 0f) { if (incomplete++ < 3) GD.Print($"[zone] light {name} lacks {(colour is null ? "a colour" : "a range")}: {string.Join(" ", g.Init.Select(o => o.Op.ToString("x2")))}"); continue; }
+            float Ch(int shift) => ((c >> shift) & 0xFF) / 128f;
+            // The generator's origin is in FFXI space; the zone batches are in ours (X and Y negated).
+            lights.Add(new XiLighting.PointLight(slot, new Vector3(-g.OriginX, -g.OriginY, g.OriginZ),
+                new Vector3(Ch(0), Ch(8), Ch(16)), range * rm, theta, tm * scale, curve));
+            found++;
+        }
+        XiLighting.SetPointLights(lights);
+        GD.Print($"[zone] retail point lights: {found} of {slots.Count} referenced lights found ({missingGen} with no generator, {incomplete} incomplete)");
     }
 
     /// A zone point light from its generator record, or null when the record lacks a colour or a range.

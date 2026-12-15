@@ -51,11 +51,13 @@ public partial class ShipDriver : Node3D
             var mmb = MmbDecoder.Decode(dat[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)]);
             foreach (var md in mmb.Meshes)
             {
-                // Baked lighting at twice its stored value, as the zone's scenery draws it.
+                // Baked lighting scaled as the zone's scenery stores it.
+                float scale = ZoneLoader.VertexColorScale(unlit);
                 var lit = new MeshData
                 {
                     Positions = md.Positions, Normals = md.Normals, Uvs = md.Uvs, Indices = md.Indices,
-                    Colors = md.Colors is { Length: > 0 } ? System.Array.ConvertAll(md.Colors, x => x * 2f) : null,
+                    Colors = md.Colors is { Length: > 0 } ? System.Array.ConvertAll(md.Colors, x => x * scale)
+                           : System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Repeat(0.5f * scale, md.VertexCount * 3)),
                 };
                 var mi = new MeshInstance3D { Mesh = ZoneRenderer.BuildRawMesh(lit) };
                 if (md.TextureId is { } id && textures.TryGetValue(id.Trim(), out var tex))

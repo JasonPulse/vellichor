@@ -2475,18 +2475,25 @@ Bugs in our code that Gordian's docs expose (confirmed by reading our source 202
       Gustaberg Stone 141,426, Object 131,657, Path 43,379, Wood 16,116, DeepWater 8,037, Grass 7,270, the
       mix Gordian reports. Live 2026-11-28: zones load and walk with it (West/East Sarutabaruta, Windurst
       Woods). Left: footsteps by terrain (audio item below) are the first consumer still to build.
-- [ ] **Zone lighting record read from the wrong block.** `ZoneLighting.cs` reads the model (actor) sun,
-      ambient and fog and lights terrain with them, and reads sky colours at 0x74/0x88 (slices 2 and 7).
-      G: `EnvironmentDecoder.cs:42-105`: indoor flag +0x00; model block sun +0x0C, moon +0x10, ambient
-      +0x14, fog +0x18, fog end +0x1C, fog start +0x20, multiplier +0x24; terrain block the same at
-      +0x2C..+0x44; clear colour +0x4C, draw distance +0x58, dome spokes u16 +0x5E, radius +0x68; 8 sky
-      slice colours at +0x6C, 8 float elevations at +0x8C. This also answers "the table gives no near
-      value" in the East Sarutabaruta fog item (near is +0x20 / +0x40). The [x] sky item is wrong on these.
-- [ ] **Point light op 0x58 misread.** `ZoneLoader.cs` `PointLight` reads 0x58 as (inner, outer). G
+- [~] **Point light op 0x58 misread.** `ZoneLoader.cs` `PointLight` reads 0x58 as (inner, outer). G
       (`docs/rendering/lighting.md:130-144`): range, theta (power), range multiplier, theta multiplier, the
       multipliers applied as 2^x (1+x between -1 and 0). Falloff `vc * max(N.L,0) * (bytes/128) * power /
       d^2` inside range. Placement +0x54 holds up to four 1-based light refs; +0x46 bit 0 means no point
       lights, bit 1 interior only. Clock op 0x49 drives theta from a curve (`pttm`).
+      2026-11-28 built for the retail look: MzbDecoder reads the ZoneDef light table (header +0x18) and each
+      placement's four references (+0x54) and flags (+0x46); ZoneLoader numbers the referenced lights, stores each
+      vertex's four slots as CUSTOM1, and fills XiLighting's 256 x 2 light texture from the 0x47 generators found
+      anywhere in the DAT outside weat/ (Windurst Woods effe/poin, Mhaura mode/pl, Castle Zvahl mode/ligh): colour
+      bytes/128, 0x58 range x 2^mult and theta x 2^mult, theta replaced by the 0x6C clock curve by the hour. The
+      terrain shader adds colour x power x max(N.L,0) / d^2 inside the range to the per-vertex sum. Placements with
+      +0x46 bits 0 or 1 take none. graphics.point_lights scales the power (0 off). Offline A/B at Windurst Woods'
+      Leviathan Gate (122,-5,-40) at 22:00: the gate walls lit warm by LT12-15, dark with the setting at 0; noon
+      unlit (curve "tilt" 0 by day) (scratchpad light/gate_22.png, gate_22_off.png, gate_12.png). Live
+      2026-11-28 Mhaura at the server's 18:00: 9 of 9 lights found, lamp glow on the doorway, clean logout
+      (light/live3.png). Left: Castle Zvahl Baileys finds 26 of 63 referenced lights; the other 37 names (018,
+      019, 043, 2xx...) appear in no chunk of the zone DAT, so they live in another file. Lights under weat/
+      (weather-only) are skipped. Actors and lit effects take no point lights yet (G does them per pixel).
+      Modern mode keeps its OmniLight3D lights, whose 0x58 read is still the old (inner, outer) one.
 - [~] **Melee swing family wrong.** `EntityRenderer.cs:662` plays `ati{res.Animation}`. G: the result's
       animation field picks the FAMILY: 0 `ati*`, 1 `bti*` (off hand), 2 `cti*` (right kick), 3 `dti*`
       (left kick), random variant within it; moving swings use `atf0/atb0/atl0/atr0`
@@ -2516,39 +2523,57 @@ Bugs in our code that Gordian's docs expose (confirmed by reading our source 202
       route to overland (PupBrain notes the same); the effect banks using it (se007, se032, se041...) were not
       hit by any run yet.
 
-Lighting and sky. COVERED, not to be worked from this list: Jason 2026-11-28 says lighting is already
-covered and barjack is handling it. The items stay below as reference only, so his work can be compared
-against Gordian's numbers. The 0x2F block and 0x58 bug lines above fall under the same call.
+Lighting and sky. Jason 2026-11-28: work these if they are not covered. Nothing from barjack was in the repo or
+on either remote branch, and zones still drew unshaded, so they are being worked. The 0x2F block read is fixed
+(ZoneLighting reads both blocks, the indoor flag and the 8 slices; seen live in Mhaura 2026-11-28).
 
-- [ ] **Light terrain per vertex from the 0x2F terrain block.** G rule (`TerrainShaders.cs:62-66,121-126`):
-      `clamp(vc*amb + vc*max(N.L,0)*sun + vc*max(-N.L,0)*moon + pointlights, 0, 1)`, fragment `2*lit*texel`,
-      linear fog. Ambient = byte/510 x (1.40, 1.36, 1.45) when every channel < 0xCC, capped 0.5; sun/moon
-      = byte/255 x multiplier with the same lift (`ZoneEnvironmentSettings.cs:316-342,384-390`). Ours draws
-      zones unshaded with only `ZoneTint`. Likely cause of "night too bright and too warm" in the
-      2026-11-26 East Sarutabaruta side-by-side.
-- [ ] **Light actors from the model block.** G `ActorLighting.cs:30-39`: sun, moon, ambient x 2.0, capped
-      0.9; per-piece multiplier at 0x8010 block +16 (Ifrit 1.4); actors take the sub-environment of the
-      floor they stand on. Ours: character materials unshaded, full brightness at midnight and in caves.
-- [ ] **Per-weather keyframes and cross-fade.** Key each 0x2F by its `weat/<weather>/HHMM` directory, keep
-      `ev??` ones apart (G `ZoneDataLoader.cs:956-1017`); cross-fade lights, fog and sky over 5.0 s on a
-      weather change (`WeatherCrossFade.cs:21`). Ours keeps the first keyframe per HHMM regardless.
-- [ ] **Retail fog curve.** Terrain fog colour +0x38, linear from authored start to 1.25 x authored end
-      outdoors; dungeons x 3.0 at both ends (G `ZoneEnvironmentSettings.cs:131,143,221-243`). Ours 0.6 x far
-      to far with the model fog.
-- [ ] **Sub-environments and indoor light direction.** Placements link to `ev??` keyframes via ZoneDef
-      +0x4C. Indoor keyframe's moon slot is a signed direction ((b>127 ? b-256 : b)/128, Z negated); indoor
-      flag from +0x00 replaces our "same sky all day" heuristic (G `ZoneEnvironmentSettings.cs:285-296,354-381`).
-- [ ] **Sky dome from the 8 slices** at their elevations (x pi/2), -0.15 skirt, authored spokes clamped
-      12-64, +-0.5/255 dither, clear colour = slice 0 (G `SkyDomeRenderer.cs:143-221`). Replaces the
-      two-colour `ProceduralSkyMaterial`.
+- [~] **Light terrain per vertex from the 0x2F terrain block.** G rule (`TerrainShaders.cs:62-66,121-126`):
+      `clamp(vc*amb + vc*max(N.L,0)*sun + vc*max(-N.L,0)*moon + pointlights, 0, 1)`, fragment `2*lit*texel`.
+      2026-11-28 built for the retail look (graphics.modern off): Render/XiLighting.cs terrain shader, lights as
+      global shader parameters SkyDriver sets each frame from ZoneLighting.Resolve (ambient byte/510 with the
+      dark lift capped 0.5, sun/moon byte/255 x power with the lift, dungeon conversion for indoor keyframes
+      with a sun). Vertex colour stored as is (ZoneLoader.VertexColorScale), the meshes' own normals carried
+      through each placement instead of recomputed ones, texture sampled raw so the modulate-2x is in the
+      game's colour space. Offline Valkurm Dunes at G's capture spot (60.989 -2.801 -151.001) at 00/06/12/18:
+      noon sand clips white as G records retail doing, dusk leaves west-facing cliffs dark with warm sand,
+      midnight is moonlit blue (scratchpad light/valk_*.png). Castle Zvahl Baileys at 19:00 in snow reads as
+      dark stone in fog. Live 2026-11-28 Mhaura at the server's noon: renders lit, clean logout
+      (light/live1.png). Live again at the server's 18:00: purple dusk sky, sun-facing cliff warm, the far side
+      in shade (light/live3.png). Point lights now join the sum (item above). Left: a live night look, and a
+      side-by-side against the retail client at a noted hour (G's Valkurm captures are the reference).
+- [~] **Light actors from the model block.** G `ActorLighting.cs:30-39`: sun, moon, ambient x 2.0, capped
+      0.9. 2026-11-28 built: XiLighting.ActorShader on every character surface in the retail look (neutral
+      vertex colour, doubled model lights, cap 0.9, modulate-2x). Seen offline in Valkurm at all four hours and
+      live in Mhaura at noon. Left: the per-piece multiplier at 0x8010 block +16 (Ifrit 1.4), actors taking
+      the sub-environment of the floor they stand on, and a night check in game.
+- [~] **Per-weather keyframes and cross-fade.** 2026-11-28 built: ZoneLighting.Decode files each 0x2F by its
+      weat/<weather> directory (ev?? apart as sub-environments, dungeon indoor keyframes as the main table when
+      a zone has no outdoor one); a weather the zone lacks takes its category (G's fallback order); SkyDriver
+      cross-fades 5.0 s on a change. VELLICHOR_LIGHTTEST=116 passes 9/9 (mist closes the fog to 99 yalms
+      against 451, rain borrows the cloudy keyframes); VELLICHOR_SKYTEST passes 6/6 (16 of 20 weather ids
+      change the fog, 4 distinct levels: the zone authors 4 weathers). The hand-picked weather fog densities
+      now apply only to a zone with no table. Left: a weather change seen fading in game.
+- [~] **Retail fog curve.** 2026-11-28 built: linear depth fog from the authored start to 1.25 x the authored
+      end outdoors, 3 x both in dungeons (ZoneLighting.Resolve), the sky dome left unfogged. Left: judged in game
+      against retail at a distance.
+- [~] **Sub-environments and indoor light direction.** 2026-11-28: the indoor flag from +0x00 now decides
+      indoors (ZoneLightTable.IndoorOnly replaces the "same sky all day" heuristic), and an indoor keyframe's
+      moon slot is read as the light direction (Ordelle's Caves resolves to (-0.01, 0.71, -0.71)). Left:
+      linking placements to their ev?? keyframes via ZoneDef +0x4C, which needs per-placement lights in the
+      terrain shader.
+- [~] **Sky dome from the 8 slices** at their elevations (x pi/2). 2026-11-28 built: XiLighting.SkyShader, a
+      Godot sky shader taking the keyframe's 8 colours and elevations, horizon colour below. Replaces the
+      ProceduralSkyMaterial when the zone has a table, in both looks. Seen offline (Valkurm dusk gradient) and
+      live (Mhaura noon). Left: the +-0.5/255 dither; spokes and the -0.15 skirt are not needed for a shader sky.
 - [ ] **Sky layers from `weat/*` generators**: `star`/`sta1` stars, 12 moon phase cards on `moonshap` with
       `kasa` halo, `cld1` (alpha) / `cld2` (additive) / `ykum` (reverse-subtract) clouds with colour ops
       0x3C-0x3E and UV scroll 0x27/0x28, `sun1-3`, lens flares `lf01-03` gated by a raycast, drawn in DAT
       order (G `docs/rendering/sky-and-weather.md:16-41`). Sun direction (-sin a, -cos a, 0), a = hour x
       pi/12, moon opposite (G `VanaTime.cs:236-240`).
-- [ ] **Drop Filmic tone mapping and the night exposure/saturation hack.** Retail is `2*lit*texel` then a
-      plain clamp (G `lighting.md:11-12`). Ours: Filmic in `Main.cs`, exposure 0.46 / saturation 0.62 at
-      night in `SkyDriver.cs`.
+- [~] **Drop Filmic tone mapping and the night exposure/saturation hack.** 2026-11-28: the retail look uses
+      Godot's linear tone mapper (a plain clamp, MainGraphics); modern keeps Filmic. The night exposure and
+      saturation curve now runs only for a zone with no lighting table. Seen live in Mhaura at noon. Left: in game
+      at night.
 - [ ] **Retail-style shadows.** Projected body for the local player, dark circles for others: opacity 0.5,
       circle 0.45 at radius 0.22 x height, light elevation >= 0.6, ground plane fitted from collision 0.75
       yalm around the feet, slope cap 0.7, eased 0.2 s (G `EntityRenderer.Shadow.cs:56-77`).

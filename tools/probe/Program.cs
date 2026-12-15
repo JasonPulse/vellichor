@@ -92,6 +92,9 @@ case "sound": return Sound(args.ElementAtOrDefault(1), args.ElementAtOrDefault(2
     case "evall": return EvAll(args);
     case "coll": return Coll(args.ElementAtOrDefault(1));
     case "lifts": return Lifts(args.ElementAtOrDefault(1));
+    case "meshrank": return MeshRank(args.ElementAtOrDefault(1));
+    case "windids": return WindIds(args.ElementAtOrDefault(1));
+    case "dmsg08": return Dmsg08(args.ElementAtOrDefault(1));
     case "animbone": return AnimBone(args.Skip(1).ToArray());
     case "wjoints": return WJoints(args.ElementAtOrDefault(1), args.ElementAtOrDefault(2));
     case "bench": return Bench(args.ElementAtOrDefault(1), args.ElementAtOrDefault(2));
@@ -211,15 +214,20 @@ int Light(string[] a)
         int fileId = id <= 255 ? 100 + id : 83891 + (id - 256);
         var p = dat.ResolveFileId(fileId);
         if (p is null || !File.Exists(p)) { Console.WriteLine($"{id}: unresolved"); continue; }
-        var keys = Vellichor.Dat.ZoneLighting.Decode(File.ReadAllBytes(p));
-        int suns = keys.Select(k => k.Sun).Distinct().Count();
-        int ambs = keys.Select(k => k.Ambient).Distinct().Count();
-        int skies = keys.Select(k => (k.Horizon, k.Zenith)).Distinct().Count();
-        Console.WriteLine($"{id}: {keys.Count} keys, {suns} sun, {ambs} ambient, {skies} sky{(Vellichor.Dat.ZoneLighting.IsIndoors(keys) ? " INDOORS" : "")}  " +
-            string.Join(" ", keys.Select(k => $"{k.Minutes / 60:00}{k.Minutes % 60:00}:{k.Sun.R},{k.Sun.G},{k.Sun.B}")));
-        // VELLICHOR_LIGHTALL=1: every field of every key, to compare the night against the day.
+        var table = Vellichor.Dat.ZoneLighting.Decode(File.ReadAllBytes(p));
+        Console.WriteLine($"{id}: {table.Count} keys{(table.IndoorOnly ? " INDOORS" : "")}, weathers " +
+            string.Join(" ", table.Weather.Select(w => $"{w.Key}({w.Value.Count})")) +
+            (table.SubEnvironments.Count > 0 ? ", sub-environments " + string.Join(" ", table.SubEnvironments.Keys) : ""));
+        // VELLICHOR_LIGHTALL=1: what the lights resolve to at a few hours in fine weather, for comparing hours.
         if (Environment.GetEnvironmentVariable("VELLICHOR_LIGHTALL") == "1")
-            foreach (var k in keys) Console.WriteLine($"  {k}");
+            foreach (float h in new[] { 0f, 6f, 12f, 18f })
+                if (table.At(h, 0) is { } k)
+                {
+                    var s = Vellichor.Dat.ZoneLighting.Resolve(k, h);
+                    string V(System.Numerics.Vector3 v) => $"({v.X:0.00},{v.Y:0.00},{v.Z:0.00})";
+                    Console.WriteLine($"  {h:00}:00 sun {V(s.Sun)} moon {V(s.Moon)} amb {V(s.Ambient)} actor sun {V(s.ActorSun)} amb {V(s.ActorAmbient)} " +
+                        $"fog {(s.FogOn ? $"{s.FogStart:0}-{s.FogEnd:0}" : "off")} dir {V(s.SunDirection)}");
+                }
     }
     return 0;
 }
@@ -989,6 +997,76 @@ int AnimBone(string[] a)
             Console.WriteLine($"{Path.GetFileName(f)} '{c.Name}': bone {bone} keyed, trans ({k.Trans.X:0.##},{k.Trans.Y:0.##},{k.Trans.Z:0.##}) scale ({k.Scale.X:0.##},{k.Scale.Y:0.##},{k.Scale.Z:0.##})");
         }
     }
+    return 0;
+}
+
+// dmsg08 <dialog.DAT>: the first lines that name the player (code 08), as the event path renders them.
+int Dmsg08(string? file)
+{
+    if (file is null || !File.Exists(file)) { Console.Error.WriteLine("usage: dmsg08 <dialog.DAT>"); return 1; }
+    var t = DMsgDecoder.Decode(File.ReadAllBytes(file));
+    if (t is null) { Console.WriteLine("not a dialog table"); return 1; }
+    var names = new DMsgDecoder.Names("Zzthenenfen", "Pattsu-Yabittsu", false, false, Player: "Zzthenenfen", Speaker: "Pattsu-Yabittsu");
+    int shown = 0;
+    for (int i = 0; i < t.Count && shown < 5; i++)
+    {
+        string with = t.Text(i, null, names), without = t.Text(i);
+        if (with != without && with.Contains("Zzthenenfen")) { Console.WriteLine($"#{i}: {without}\n  -> {with}"); shown++; }
+    }
+    return 0;
+}
+
+// windids <zone.DAT>: the MMB ids whose meshes carry wind offsets, and the placements nearest a point that do not.
+int WindIds(string? file)
+{
+    if (file is null || !File.Exists(file)) { Console.Error.WriteLine("usage: windids <zone.DAT>"); return 1; }
+    var data = File.ReadAllBytes(file);
+    var sway = new SortedSet<string>(); var still = new SortedSet<string>();
+    foreach (var c in ChunkReader.Walk(data).Where(c => c.Type == 0x2e))
+    {
+        var m = MmbDecoder.Decode(data.AsSpan(c.PayloadOffset, c.PayloadLength).ToArray());
+        if (m.Meshes.Any(x => x.WindOffsets is not null)) sway.Add(m.MmbId); else still.Add(m.MmbId);
+    }
+    Console.WriteLine($"swaying ids ({sway.Count}): {string.Join(" ", sway)}");
+    var mzb = ChunkReader.Walk(data).Where(c => c.Type == 0x1c).SelectMany(c => MzbDecoder.Decode(data.AsSpan(c.PayloadOffset, c.PayloadLength).ToArray()));
+    var near = mzb.Where(i => !sway.Contains(i.Id)).OrderBy(i => Math.Abs(i.PosX - 84) + Math.Abs(i.PosZ + 69)).Take(12);
+    Console.WriteLine("nearest still placements to (84,-69): " + string.Join(" ", near.Select(i => $"{i.Id}@({i.PosX:0},{i.PosZ:0})")));
+    return 0;
+}
+
+// meshrank <zone.DAT>: placements whose mesh differs between the old lookup (last id wins, then first chunk name) and the
+// ranked one (own name > name tail > chunk name; same as ZoneLoader).
+int MeshRank(string? file)
+{
+    if (file is null || !File.Exists(file)) { Console.Error.WriteLine("usage: meshrank <zone.DAT>"); return 1; }
+    var data = File.ReadAllBytes(file);
+    var oldMap = new Dictionary<string, List<MeshData>>();
+    var map = new Dictionary<string, List<MeshData>>(StringComparer.OrdinalIgnoreCase);
+    var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    void Reg(string k, List<MeshData> m, int r)
+    {
+        if (string.IsNullOrWhiteSpace(k)) return;
+        if (rank.TryGetValue(k, out int h) && (r < h || (r == h && (r == 0 || m.Sum(x => x.VertexCount) <= map[k].Sum(x => x.VertexCount))))) return;
+        map[k] = m; rank[k] = r;
+    }
+    foreach (var c in ChunkReader.Walk(data).Where(c => c.Type == 0x2e))
+    {
+        var mmb = MmbDecoder.Decode(data.AsSpan(c.PayloadOffset, c.PayloadLength).ToArray());
+        if (mmb.Meshes.Count == 0) continue;
+        oldMap[mmb.MmbId] = mmb.Meshes; oldMap.TryAdd(c.Name.ToLowerInvariant(), mmb.Meshes);
+        Reg(mmb.MmbId, mmb.Meshes, 2);
+        if (mmb.MmbId.Trim().LastIndexOf(' ') is int sp and > 0) Reg(mmb.MmbId.Trim()[(sp + 1)..], mmb.Meshes, 1);
+        Reg(c.Name, mmb.Meshes, 0);
+    }
+    var diff = new Dictionary<string, int>();
+    int resolvedNew = 0, resolvedOld = 0;
+    foreach (var i in ChunkReader.Walk(data).Where(c => c.Type == 0x1c).SelectMany(c => MzbDecoder.Decode(data.AsSpan(c.PayloadOffset, c.PayloadLength).ToArray())))
+    {
+        oldMap.TryGetValue(i.Id, out var o); map.TryGetValue(i.Id, out var n);
+        if (o is not null) resolvedOld++; if (n is not null) resolvedNew++;
+        if (!ReferenceEquals(o, n)) diff[i.Id] = diff.GetValueOrDefault(i.Id) + 1;
+    }
+    Console.WriteLine($"placements resolved old {resolvedOld}, new {resolvedNew}; differing ids: {string.Join(" ", diff.Select(kv => $"{kv.Key}x{kv.Value}"))}");
     return 0;
 }
 

@@ -26,7 +26,10 @@ public sealed partial class SkyDriver : Node
     private int _appliedWeather = -1;
 
     public SkyDriver(DirectionalLight3D sun, DirectionalLight3D fill, Godot.Environment env)
-    { _sun = sun; _fill = fill; _env = env; }
+    { _sun = sun; _fill = fill; _env = env; _skyAffect = env.FogSkyAffect; }
+
+    // How much fog the background takes as Main set it up (none for the magenta hole diagnostic).
+    private readonly float _skyAffect;
 
     /// Last values applied, so a harness can assert on them without reading the scene.
     public float SunPitchDeg { get; private set; }
@@ -49,26 +52,66 @@ public sealed partial class SkyDriver : Node
     {
         if (ws is null) return;
         // Fractional hour so the sun sweeps smoothly rather than stepping once a Vana'diel hour.
-        float hour = Indoors ? 12f : ws.VanaHour + ws.VanaMinute / 60f;
+        // Without the zone's own table a room is held at midday; with it, the table says how the room is lit.
+        float hour = Indoors && _table is null ? 12f : ws.VanaHour + ws.VanaMinute / 60f;
         Hour = ws.VanaHour;
-        ApplyTime(hour);
-        ApplyWeather(Indoors ? (int)W.None : ws.Weather);
+        int weather = Indoors ? (int)W.None : ws.Weather;
+        ApplyTime(hour, weather);
+        ApplyWeather(weather);
         if (_precip is not null && _precipAnchor is not null)
             _precip.GlobalPosition = _precipAnchor.GlobalPosition + new Vector3(0, 14, 0);
     }
 
     /// Sun elevation and colour for a Vana'diel hour. 06:00 rise, 12:00 zenith, 18:00 set.
-    // The zone's own per-hour sky table, when its DAT carried one. Null falls back to the generic curve.
-    private System.Collections.Generic.List<Vellichor.Dat.ZoneLightKey>? _zoneKeys;
+    // The zone's own lighting table, when its DAT carried one. Null falls back to the generic curve.
+    private Vellichor.Dat.ZoneLightTable? _table;
 
-    /// Hand the driver the lighting table decoded from the zone DAT. Passing an empty list clears it, so a
-    /// zone without one falls back rather than keeping the previous zone's sky.
-    public void SetZoneLighting(System.Collections.Generic.List<Vellichor.Dat.ZoneLightKey>? keys)
-        => _zoneKeys = keys is { Count: > 0 } ? keys : null;
+    /// Hand the driver the lighting table decoded from the zone DAT. An empty table clears it, so a zone without
+    /// one falls back rather than keeping the previous zone's sky. A new zone starts without a weather fade.
+    public void SetZoneLighting(Vellichor.Dat.ZoneLightTable? table)
+    {
+        _table = table is { Count: > 0 } ? table : null;
+        _litWeather = -1;
+        _fadeFrom = -1;
+    }
+
+    /// Retail's weather change cross-fades the lights, fog and sky over 5 seconds (GordianXI WeatherCrossFade).
+    public const float WeatherFadeSeconds = 5f;
+    private int _litWeather = -1, _fadeFrom = -1;
+    private ulong _fadeStartMs;
+
+    /// The keyframe lighting the scene now: the hour's blend for the weather, mid-fade from the last weather.
+    public Vellichor.Dat.ZoneLightKey? CurrentKey(float hour, int weather)
+    {
+        if (_table is null) return null;
+        ulong now = Time.GetTicksMsec();
+        if (weather != _litWeather)
+        {
+            if (_litWeather >= 0 && !_noFade) { _fadeFrom = _litWeather; _fadeStartMs = now; }
+            _litWeather = weather;
+        }
+        var key = _table.At(hour, weather);
+        if (_fadeFrom >= 0 && key is not null)
+        {
+            float t = (now - _fadeStartMs) / 1000f / WeatherFadeSeconds;
+            if (t >= 1f) _fadeFrom = -1;
+            else if (_table.At(hour, _fadeFrom) is { } from) key = Vellichor.Dat.ZoneLightKey.Lerp(from, key, t);
+        }
+        return key;
+    }
+
+    /// Ends a weather fade at once, for the harness, which reads each weather straight after setting it.
+    public void SkipFade() => _noFade = true;
+    private bool _noFade;
+
+    /// The resolved lights of the last frame, for the harness.
+    public Vellichor.Dat.ZoneLightState? Light { get; private set; }
+
+    private static bool RetailLook => Vellichor.Controls.ClientSettings.GetInt("graphics.modern", 0) == 0;
 
     // The zone's surface materials, tinted by the hour (see ApplyTime). Handed over by each zone load.
-    private System.Collections.Generic.List<StandardMaterial3D> _zoneMaterials = new();
-    public void SetZoneMaterials(System.Collections.Generic.IEnumerable<StandardMaterial3D> mats) => _zoneMaterials = new(mats);
+    private System.Collections.Generic.List<Material> _zoneMaterials = new();
+    public void SetZoneMaterials(System.Collections.Generic.IEnumerable<Material> mats) => _zoneMaterials = new(mats);
 
     // The zone's point lights, scaled by their own day curve each hour (lamps go out in daylight).
     private System.Collections.Generic.List<OmniLight3D> _zoneLights = new();
@@ -111,11 +154,15 @@ public sealed partial class SkyDriver : Node
     public Color ZoneTint { get; private set; } = Colors.White;
 
     /// True when the sky colours are coming from the zone's own table rather than the fallback curve.
-    public bool UsingZoneLighting => _zoneKeys is not null;
+    public bool UsingZoneLighting => _table is not null;
 
-    private static Color C((byte R, byte G, byte B) c) => new(c.R / 255f, c.G / 255f, c.B / 255f);
 
-    private void ApplyTime(float hour)
+    private static Color C(System.Numerics.Vector3 c) => new(c.X, c.Y, c.Z);
+
+    private ShaderMaterial? _skyShader;
+    private Material? _proceduralSky;
+
+    private void ApplyTime(float hour, int weather)
     {
         // -90 at midnight (below the horizon) through +90 at noon.
         float t = (hour - 6f) / 12f;                       // 0 at sunrise, 1 at sunset
@@ -129,35 +176,69 @@ public sealed partial class SkyDriver : Node
         SunPitchDeg = day ? pitch : -20f;                  // at night the fill light does the work
         SunElevationDeg = day ? -pitch : -90f;
 
-        // The zone's own table wins on COLOUR. Brightness stays on the curve above: FFXI textures are
-        // pre-lit, so what actually reads is the post-process exposure at the bottom of this method, and
-        // that curve is tuned and covered by the sky harness. Swapping colours is the fidelity win;
-        // swapping the exposure too would be re-tuning a working thing on a guess.
-        Vellichor.Dat.ZoneLightKey? zk = _zoneKeys is null ? null : Vellichor.Dat.ZoneLighting.At(_zoneKeys, hour);
-        if (zk is { } k2)
+        var key = CurrentKey(hour, weather);
+        if (key is not null)
         {
-            SunColor = C(k2.Sun);
+            // The zone's table lights the scene. The retail look's shaders read the lights directly (XiLighting);
+            // Godot's sun follows the same direction and the table's sun colour for modern mode and the shadows.
+            var st = Vellichor.Dat.ZoneLighting.Resolve(key, hour);
+            Light = st;
+            XiLighting.Apply(st);
+            XiLighting.UpdatePointLights(hour);
+            var dir = new Vector3(st.SunDirection.X, st.SunDirection.Y, st.SunDirection.Z).Normalized();
+            _sun.Basis = Basis.LookingAt(-dir, Vector3.Back);
+            SunElevationDeg = Mathf.RadToDeg(Mathf.Asin(Mathf.Clamp(dir.Y, -1f, 1f)));
+            SunPitchDeg = -SunElevationDeg;
+            SunColor = C(key.TerrainSun);
             if (SunColor is { R: 0, G: 0, B: 0 }) SunColor = night;   // the table's night sun is pure black
-        }
+            _sun.LightColor = SunColor;
+            _sun.LightEnergy = SunEnergy;
+            _fill.LightEnergy = day ? 0.35f : 0.22f;
+            _fill.LightColor = C(key.TerrainAmbient);
 
-        _sun.RotationDegrees = new Vector3(SunPitchDeg, -40f, 0);
-        _sun.LightColor = SunColor;
-        _sun.LightEnergy = SunEnergy;
-        _fill.LightEnergy = day ? 0.35f : 0.22f;
-        _fill.LightColor = zk is { } k3 ? C(k3.Ambient)
-                         : day ? new Color(0.85f, 0.9f, 1f) : new Color(0.3f, 0.36f, 0.55f);
-
-        if (_env.Sky?.SkyMaterial is ProceduralSkyMaterial sky)
-        {
-            if (zk is { } k4)
+            // The sky dome from the keyframe's eight slices.
+            if (_env.Sky is { } skyRes)
             {
-                // Gradient stop 0 is the horizon and the later stops climb to the zenith; the final entry
-                // is a terminator rather than a colour, so the fifth is the top of the real ramp.
-                sky.SkyHorizonColor = C(k4.Horizon);
-                sky.SkyTopColor = C(k4.Zenith);
-                SkyHorizon = sky.SkyHorizonColor; SkyZenith = sky.SkyTopColor;
+                _proceduralSky ??= skyRes.SkyMaterial;
+                _skyShader ??= new ShaderMaterial { Shader = XiLighting.SkyShader() };
+                var cols = new Color[8];
+                var elev = new float[8];
+                for (int i = 0; i < 8; i++) { cols[i] = C(st.Slices[i].Color); elev[i] = st.Slices[i].Elevation; }
+                _skyShader.SetShaderParameter("slice_color", cols);
+                _skyShader.SetShaderParameter("slice_elev", elev);
+                if (skyRes.SkyMaterial != _skyShader) skyRes.SkyMaterial = _skyShader;
+                SkyHorizon = cols[0]; SkyZenith = cols[7];
             }
+            ZoneFog = st.FogOn ? C(st.FogColor) : null;
+            ZoneFogStart = st.FogStart;
+            ZoneFogFar = st.FogOn ? st.FogEnd : 0f;
+            _env.AmbientLightEnergy = day ? Mathf.Lerp(0.35f, 0.8f, Mathf.Sin(t * Mathf.Pi)) : 0.22f;
+
+            // Retail: the lights above do the darkening, so the surfaces carry no tint. Modern mode's Godot materials
+            // still take the hour's ambient against the day's brightest as a tint.
+            if (RetailLook) ZoneTint = Colors.White;
             else
+            {
+                var brightest = System.Numerics.Vector3.Zero;
+                foreach (var list in _table!.Weather.Values)
+                    foreach (var k in list)
+                        if (k.TerrainAmbient.X + k.TerrainAmbient.Y + k.TerrainAmbient.Z > brightest.X + brightest.Y + brightest.Z) brightest = k.TerrainAmbient;
+                float Ch(float v, float max) => max > 0 ? Mathf.Clamp(v / max, 0f, 1f) : 1f;
+                ZoneTint = new Color(Ch(key.TerrainAmbient.X, brightest.X), Ch(key.TerrainAmbient.Y, brightest.Y), Ch(key.TerrainAmbient.Z, brightest.Z));
+            }
+            Exposure = 1f;
+            _env.AdjustmentSaturation = SaturationScale;
+        }
+        else
+        {
+            Light = null;
+            _sun.RotationDegrees = new Vector3(SunPitchDeg, -40f, 0);
+            _sun.LightColor = SunColor;
+            _sun.LightEnergy = SunEnergy;
+            _fill.LightEnergy = day ? 0.35f : 0.22f;
+            _fill.LightColor = day ? new Color(0.85f, 0.9f, 1f) : new Color(0.3f, 0.36f, 0.55f);
+            if (_env.Sky is { } skyRes && _proceduralSky is not null && skyRes.SkyMaterial != _proceduralSky) skyRes.SkyMaterial = _proceduralSky;
+            if (_env.Sky?.SkyMaterial is ProceduralSkyMaterial sky)
             {
                 Color zenithDay = new(0.32f, 0.52f, 0.85f), zenithNight = new(0.03f, 0.04f, 0.09f);
                 Color horizDay = new(0.72f, 0.82f, 0.95f), horizNight = new(0.06f, 0.07f, 0.14f);
@@ -166,35 +247,21 @@ public sealed partial class SkyDriver : Node
                 sky.SkyHorizonColor = horizNight.Lerp(horizDay, k);
                 SkyHorizon = sky.SkyHorizonColor; SkyZenith = sky.SkyTopColor;
             }
-        }
-        ZoneFog = zk is { } k5 ? C(k5.Fog) : null;
-        ZoneFogFar = zk?.FogFar ?? 0f;
-        _env.AmbientLightEnergy = day ? Mathf.Lerp(0.35f, 0.8f, Mathf.Sin(t * Mathf.Pi)) : 0.22f;
-
-        // FFXI's surfaces are pre-lit, so the sun alone changes little on them. With the zone's table, the
-        // hour's ambient against the table's brightest ambient tints the zone's materials: the game's own
-        // night (East Sarutabaruta 98,100,136 against 177,179,184 at noon) is a blue night that still reads.
-        // The frame itself is left alone, because the table's sky is already dark at night: darkening the
-        // whole frame to 0.46 and desaturating to 0.62 on top of it drew a black sky (Jason, 2026-10-10).
-        // Without a table, the old post-process curve stays.
-        float lit = day ? Mathf.Clamp(Mathf.Sin(t * Mathf.Pi) * 1.25f, 0f, 1f) : 0f;
-        if (zk is { } k6 && _zoneKeys is not null)
-        {
-            var brightest = _zoneKeys[0].Ambient;
-            foreach (var key in _zoneKeys)
-                if (key.Ambient.R + key.Ambient.G + key.Ambient.B > brightest.R + brightest.G + brightest.B) brightest = key.Ambient;
-            float Ch(byte v, byte max) => max > 0 ? Mathf.Clamp(v / (float)max, 0f, 1f) : 1f;
-            ZoneTint = new Color(Ch(k6.Ambient.R, brightest.R), Ch(k6.Ambient.G, brightest.G), Ch(k6.Ambient.B, brightest.B));
-            Exposure = 1f;
-            _env.AdjustmentSaturation = SaturationScale;
-        }
-        else
-        {
+            ZoneFog = null;
+            ZoneFogFar = 0f;
+            _env.AmbientLightEnergy = day ? Mathf.Lerp(0.35f, 0.8f, Mathf.Sin(t * Mathf.Pi)) : 0.22f;
+            // Without a table, the old post-process curve darkens the night.
+            float lit = day ? Mathf.Clamp(Mathf.Sin(t * Mathf.Pi) * 1.25f, 0f, 1f) : 0f;
             ZoneTint = Colors.White;
             Exposure = Mathf.Lerp(0.46f, 1.0f, lit);
             _env.AdjustmentSaturation = Mathf.Lerp(0.62f, 1.0f, lit) * SaturationScale;
         }
-        foreach (var m in _zoneMaterials) if (GodotObject.IsInstanceValid(m)) m.AlbedoColor = ZoneTint;
+        foreach (var m in _zoneMaterials)
+        {
+            if (!GodotObject.IsInstanceValid(m)) continue;
+            if (m is StandardMaterial3D sm) sm.AlbedoColor = ZoneTint;
+            else if (m is ShaderMaterial wm && !RetailLook) wm.SetShaderParameter("albedo_color", ZoneTint);   // ZoneLoader.WindMaterial
+        }
         _lastHour = hour;
         Vellichor.Dat.EffectSim.DayFraction = hour / 24f;
         ApplyLights(hour);
@@ -210,6 +277,7 @@ public sealed partial class SkyDriver : Node
     /// The zone table's fog tint and far distance for the current hour, or null when there is no table.
     /// Weather still wins when it is doing something: a squall's fog is the squall's, not the hour's.
     public Color? ZoneFog { get; private set; }
+    public float ZoneFogStart { get; private set; }
     public float ZoneFogFar { get; private set; }
 
     /// Post-process brightness applied for the current hour. 1.0 at midday, ~0.46 at night.
@@ -250,28 +318,24 @@ public sealed partial class SkyDriver : Node
             W.Gales => (0.0018f, new Color(0.70f, 0.76f, 0.80f)),
             _ => (0.0f, new Color(0.6f, 0.7f, 0.8f)),
         };
-        // Clear weather falls back to the zone's own distance fog rather than to no fog at all. FFXI always
-        // hazes the far field, and the table says how far: 396 yalms in Ronfaure, which is where the density
-        // comes from instead of another hand-picked number. Any real weather still overrides it, because a
-        // squall's fog is the squall's and not the hour's.
-        // The zone's far value is a distance, as in D3D's linear fog: clear until well out, full at that distance.
-        // Exponential fog at a density of 1/far put 22% haze at 100 yalms, a fog across the whole middle distance
-        // in a clear field (Jason: "I don't think there is supposed to be fog in this zone"). So clear weather uses
-        // Godot's depth fog, from 60% of the far value to all of it; weather keeps its exponential haze.
-        bool zoneDepthFog = fog.density <= 0f && ZoneFog is not null && ZoneFogFar > 1f;
-        if (zoneDepthFog)
+        // With the zone's table, its keyframe for this weather owns the fog: linear from the authored start to 1.25 x
+        // the authored end outdoors, 3 x both in a dungeon (ZoneLighting.Resolve). The weather's own keyframes carry
+        // the storm's fog, so the hand-picked densities below are only for a zone without a table.
+        if (_table is not null)
         {
             _env.FogMode = Godot.Environment.FogModeEnum.Depth;
-            _env.FogDepthBegin = ZoneFogFar * 0.6f;
-            _env.FogDepthEnd = ZoneFogFar;
+            _env.FogEnabled = ZoneFog is not null;
+            _env.FogDepthBegin = ZoneFogStart;
+            _env.FogDepthEnd = Mathf.Max(ZoneFogFar, ZoneFogStart + 1f);
             _env.FogDepthCurve = 1f;
             _env.FogDensity = 1f;
-            _env.FogLightColor = ZoneFog!.Value;
-            _env.FogEnabled = true;
-            FogDensity = 1f / ZoneFogFar;   // reported for the harness: still says how far the zone's fog sits
+            _env.FogSkyAffect = 0f;   // the sky dome is the keyframe's own colours, unfogged
+            if (ZoneFog is { } zf) _env.FogLightColor = zf;
+            FogDensity = ZoneFogFar > 1f ? 1f / ZoneFogFar : 0f;   // reported for the harness
         }
         else
         {
+            _env.FogSkyAffect = _skyAffect;
             _env.FogMode = Godot.Environment.FogModeEnum.Exponential;
             FogDensity = fog.density;
             _env.FogEnabled = fog.density > 0f;

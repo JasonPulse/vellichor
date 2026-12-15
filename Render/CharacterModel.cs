@@ -107,6 +107,14 @@ public sealed class CharacterModel
             }
         }
         ModelDecoder.MeshDiag = $"ASSEMBLY {partDats.Count} parts:" + diag; // so the viewer prints EVERY part, not just the last
+        // Gear occlusion: the worn set's occlude types hide the body pieces they cover (hair under a helm, wrists
+        // under sleeves), as retail does.
+        var occlude = new HashSet<byte>();
+        foreach (var m in meshes) occlude.Add(m.OccludeType);
+        int hidden = 0;
+        for (int mi = meshes.Count - 1; mi >= 0; mi--)
+            if (MeshData.GearHides(occlude, meshes[mi].DisplayType)) { meshes.RemoveAt(mi); meshGroups.RemoveAt(mi); hidden++; }
+        if (hidden > 0) GD.Print($"[gear] occlusion hid {hidden} piece group(s); worn set occludes [{string.Join(",", System.Linq.Enumerable.Select(occlude, o => $"0x{o:X2}"))}]");
         if (meshes.Count == 0) return null;
 
         var model = Build(meshes, partDats, sk.Bones, clips);
@@ -125,8 +133,12 @@ public sealed class CharacterModel
         foreach (var n in root.FindChildren(DrawnNode + "*", "MeshInstance3D", true, false)) ((Node3D)n).Visible = drawn;
     }
 
-    /// A character surface's material for one texture.
-    public static StandardMaterial3D SurfaceMaterial(Texture2D tex) => new()
+    /// A character surface's material for one texture. The retail look (graphics.modern off) lights it from the zone's
+    /// model light block (XiLighting.ActorShader); modern mode draws the texture as is.
+    public static Material SurfaceMaterial(Texture2D tex)
+        => Vellichor.Controls.ClientSettings.GetInt("graphics.modern", 0) == 0 ? XiLighting.ActorMaterial(tex) : ModernMaterial(tex);
+
+    private static StandardMaterial3D ModernMaterial(Texture2D tex) => new()
     {
         AlbedoTexture = tex,
         CullMode = BaseMaterial3D.CullModeEnum.Disabled,
@@ -147,7 +159,7 @@ public sealed class CharacterModel
     private static CharacterModel Build(List<MeshData> meshes, IReadOnlyList<byte[]> textureDats,
                                         ModelDecoder.SkelBone[] bones, Dictionary<string, byte[]> clips)
     {
-        var texMat = new Dictionary<string, StandardMaterial3D>();
+        var texMat = new Dictionary<string, Material>();
         foreach (var dat in textureDats)
             foreach (var c in ChunkReader.Walk(dat))
             {
