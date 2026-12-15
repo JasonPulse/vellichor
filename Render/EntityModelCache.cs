@@ -179,7 +179,7 @@ public sealed class EntityModelCache
             // Merging a battle-stance DAT adds at00/at01 (and friends) plus the btl0 combat stance, which
             // is what makes a melee round visible.
             // Main hand id 0 means bare hands, which uses the five-swing hand-to-hand motion set.
-            var battle = _resolver.BattleAnimPaths(look.Race, unarmed: (look.Main & 0x0FFF) == 0, mainModelId: look.Main & 0x0FFF);
+            var battle = _resolver.BattleAnimPaths(look.Race, unarmed: (look.Main & 0x0FFF) == 0, mainModelId: look.Main & 0x0FFF, subModelId: look.Sub & 0x0FFF);
             var emotes = new List<string>(EmotePaths(look.Race));
             string key = "p:" + r.skeleton + "|" + string.Join(',', r.parts) + "|" + string.Join(',', battle);
             byte race = look.Race;

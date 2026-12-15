@@ -79,22 +79,109 @@ public sealed class ModelResolver
     // (GordianXI EntityModelLoader.ResolveWeaponParentOverrides). This replaced a per-race table picked by eye, whose
     // joints sat a few links up the arm and on the wrong side for most races: blades came out through the wrist and
     // upside down. Cached per skeleton path.
-    private readonly Dictionary<string, (int main, int sub)> _handSockets = new();
+    private readonly Dictionary<string, int[]> _jointRefs = new();
 
-    (int main, int sub) HandSockets(string skelPath)
+    int[] JointRefs(string skelPath)
     {
-        if (_handSockets.TryGetValue(skelPath, out var hs)) return hs;
-        hs = (-1, -1);
+        if (_jointRefs.TryGetValue(skelPath, out var refs)) return refs;
+        refs = System.Array.Empty<int>();
         var d = File.ReadAllBytes(skelPath);
         foreach (var c in Vellichor.Dat.ChunkReader.Walk(d))
         {
             if (c.Type != 0x29) continue;
-            var refs = Vellichor.Dat.ModelDecoder.DecodeSkeleton(d[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)]).JointRefs;
-            if (refs.Length > 127) hs = (refs[127], refs[126]);
+            refs = Vellichor.Dat.ModelDecoder.DecodeSkeleton(d[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)]).JointRefs;
             break;
         }
-        _handSockets[skelPath] = hs;
-        return hs;
+        return _jointRefs[skelPath] = refs;
+    }
+
+    (int main, int sub) HandSockets(string skelPath)
+        => JointRefs(skelPath) is { Length: > 127 } r ? (r[127], r[126]) : (-1, -1);
+
+    /// A weapon DAT's mount: Info (0x45) byte 6, a joint-reference index, or -1.
+    static int WeaponMountRef(string weaponPath)
+    {
+        try
+        {
+            var d = File.ReadAllBytes(weaponPath);
+            foreach (var c in Vellichor.Dat.ChunkReader.Walk(d))
+                if (c.Type == 0x45 && c.PayloadLength > 6) return d[c.PayloadOffset + 6] is var b && b != 0xFF ? b : -1;
+        }
+        catch { }
+        return -1;
+    }
+
+    private readonly Dictionary<(string, string, int), int> _drawnHand = new();
+
+    /// Which hand socket a drawn main weapon belongs in: the one its mount joint sits on in the battle stance.
+    /// Retail stance clips carry the weapon's mount (Info byte 6, a joint reference) onto the hand that holds it,
+    /// and that is not always the right one: the Mithra polearm stance puts the spear's mount in her LEFT fist
+    /// (retail footage: spear level at the waist, left hand leading). Forcing every main weapon into the right
+    /// hand stood that spear point-down at her feet. The weapon then takes the socket's transform, as retail does.
+    /// Poses btl0 then btl1 at frame 0 with additive keys; returns the right socket when anything is missing.
+    int DrawnMainHand(string skelPath, string? packPath, string weaponPath)
+    {
+        var refs = JointRefs(skelPath);
+        if (refs.Length <= 127) return -1;
+        int right = refs[127], left = refs[126];
+        int mountRef = WeaponMountRef(weaponPath);
+        if (packPath is null || mountRef < 0 || mountRef >= refs.Length) return right;
+        if (_drawnHand.TryGetValue((skelPath, packPath, mountRef), out var cached)) return cached;
+        int hand = right;
+        try
+        {
+            Vellichor.Dat.ModelDecoder.Skeleton? sk = null;
+            var sd = File.ReadAllBytes(skelPath);
+            foreach (var c in Vellichor.Dat.ChunkReader.Walk(sd))
+                if (c.Type == 0x29) { sk = Vellichor.Dat.ModelDecoder.DecodeSkeleton(sd[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)]); break; }
+            var clips = new Dictionary<string, Vellichor.Dat.ModelDecoder.Animation>();
+            var pd = File.ReadAllBytes(packPath);
+            foreach (var c in Vellichor.Dat.ChunkReader.Walk(pd))
+                if (c.Type == 0x2b && c.Name is "btl0" or "btl1")
+                    clips[c.Name] = Vellichor.Dat.ModelDecoder.DecodeAnimation(pd[c.PayloadOffset..(c.PayloadOffset + c.PayloadLength)]);
+            if (sk is not null && clips.Count > 0)
+            {
+                var bones = sk.Bones;
+                int n = bones.Length;
+                var key = new Dictionary<int, (System.Numerics.Quaternion q, System.Numerics.Vector3 t)>();
+                foreach (var name in new[] { "btl0", "btl1" })
+                    if (clips.TryGetValue(name, out var a))
+                        foreach (var tr in a.Tracks) if (tr.Keys.Length > 0) key[tr.Bone] = (tr.Keys[0].Rot, tr.Keys[0].Trans);
+                var wq = new System.Numerics.Quaternion[n];
+                var wt = new System.Numerics.Vector3[n];
+                var done = new bool[n];
+                void World(int i)
+                {
+                    if (done[i]) return;
+                    var b = bones[i];
+                    var rq = System.Numerics.Quaternion.Normalize(new System.Numerics.Quaternion(b.Qx, b.Qy, b.Qz, b.Qw));
+                    var rt = new System.Numerics.Vector3(b.Tx, b.Ty, b.Tz);
+                    var q = rq; var t = rt;
+                    if (key.TryGetValue(i, out var k))
+                    {
+                        q = System.Numerics.Quaternion.Normalize(k.q * rq);
+                        t = rt + System.Numerics.Vector3.Transform(k.t, rq);
+                    }
+                    int p = b.Parent;
+                    if (p < 0 || p >= n || p == i) { wq[i] = q; wt[i] = t; }
+                    else
+                    {
+                        World(p);
+                        wq[i] = System.Numerics.Quaternion.Normalize(wq[p] * q);
+                        wt[i] = wt[p] + System.Numerics.Vector3.Transform(t, wq[p]);
+                    }
+                    done[i] = true;
+                }
+                int mount = refs[mountRef];
+                if (mount < n && right < n && left < n)
+                {
+                    World(mount); World(right); World(left);
+                    if (System.Numerics.Vector3.Distance(wt[mount], wt[left]) < System.Numerics.Vector3.Distance(wt[mount], wt[right])) hand = left;
+                }
+            }
+        }
+        catch { }
+        return _drawnHand[(skelPath, packPath, mountRef)] = hand;
     }
 
     // Where a sheathed weapon sits, in the character's own model space (see ModelDecoder: a forced part
@@ -257,22 +344,59 @@ public sealed class ModelResolver
     };
 
     /// The weapon animation type a main weapon's DAT names (Info byte 3), or -1.
-    public int WeaponAnimType(int race, int mainModelId)
+    public int WeaponAnimType(int race, int mainModelId) => WeaponInfoByte(race, SlotMain, mainModelId, 3);
+
+    /// One byte of a weapon DAT's Info (0x45) section, or -1 (missing, or 0xFF): byte 3 the animation type, 6 the mount.
+    int WeaponInfoByte(int race, int slot, int modelId, int at)
     {
-        if (EquipPath(race == 6 ? 6 : race, SlotMain, mainModelId) is not { } path) return -1;
+        if (modelId == 0 || EquipPath(race == 6 ? 6 : race, slot, modelId) is not { } path) return -1;
         try
         {
             var d = File.ReadAllBytes(path);
             foreach (var c in Vellichor.Dat.ChunkReader.Walk(d))
-                if (c.Type == 0x45 && c.PayloadLength > 3) return d[c.PayloadOffset + 3] is var b && b != 0xFF ? b : -1;
+                if (c.Type == 0x45 && c.PayloadLength > at) return d[c.PayloadOffset + at] is var b && b != 0xFF ? b : -1;
         }
         catch { }
         return -1;
     }
 
-    public List<string> BattleAnimPaths(int race, bool unarmed = false, int mainModelId = 0)
+    /// Per race, the weapon types that can be dual wielded (ascending) and the first main-hand and off-hand motion packs;
+    /// a weapon's pack is the first plus its type's rank. The main-hand pack carries the dual-wield engaged stance
+    /// (btl0/btl1) and the main swings, the off-hand pack the off-hand swings. From GordianXI CharacterEquipmentResolver
+    /// (MIT), read there from the retail data. Without it a dual-wielding Mithra stood in the one-katana stance.
+    private static readonly Dictionary<int, (int[] Types, (int Folder, int File) Main, (int Folder, int File) Sub)> DualWieldPacks = new()
+    {
+        [1] = (new[] { 0, 1, 3, 7 }, (108, 112), (108, 100)),
+        [2] = (new[] { 0, 1, 2, 6 }, (110, 31), (110, 19)),
+        [3] = (new[] { 1, 2, 3, 9 }, (111, 78), (111, 66)),
+        [4] = (new[] { 0, 5 }, (112, 119), (112, 113)),
+        [5] = (new[] { 1, 3, 4 }, (114, 29), (114, 20)),
+        [7] = (new[] { 0, 2, 3, 8 }, (115, 73), (115, 61)),
+        [8] = (new[] { 1, 2, 4 }, (116, 117), (116, 108)),
+    };
+
+    static string PackPath((int Folder, int File) first, int offset)
+    {
+        int file = first.File + offset, folder = first.Folder + file / 128;
+        return $"ROM/{folder}/{file % 128}.dat";
+    }
+
+    public List<string> BattleAnimPaths(int race, bool unarmed = false, int mainModelId = 0, int subModelId = 0)
     {
         var found = new List<string>();
+        // Dual wield: a held off-hand weapon (it has a type, and its mount is not the shield mount 125) whose type and the
+        // main weapon's both have dual-wield packs swaps in the pair, main-hand pack first for its stance.
+        if (!unarmed && subModelId != 0 && DualWieldPacks.TryGetValue(race == 6 ? 5 : race, out var dw)
+            && WeaponInfoByte(race, SlotMain, mainModelId, 3) is var mt and >= 0
+            && WeaponInfoByte(race, SlotSub, subModelId, 3) is var st and >= 0
+            && WeaponInfoByte(race, SlotSub, subModelId, 6) is not 125
+            && System.Array.IndexOf(dw.Types, mt) is var mr and >= 0 && System.Array.IndexOf(dw.Types, st) is var sr and >= 0
+            && Abs(PackPath(dw.Main, mr)) is { } dwMain && Abs(PackPath(dw.Sub, sr)) is { } dwSub)
+        {
+            found.Add(dwMain);
+            found.Add(dwSub);
+            return found;
+        }
         // Both Tarutaru share one skeleton (the Skeleton table maps race 6 to race 5's file), so the female
         // uses the male's battle motions; animation-paths.json lists only race 5. Without this a Tarutaru
         // female had no swing and no combat stance and stood idle through a fight.
@@ -372,6 +496,8 @@ public sealed class ModelResolver
         Add(EquipPath(race, SlotFeet, look.Feet & 0x0FFF));
         // Weapons: sheath by category at rest (dagger->right hip, 1H->left hip, 2H->back), falling back to the
         // hand grip when the category is unknown or the race's sheath isn't tuned yet.
+        bool mainInLeft = false;
+        int subId = look.Sub & 0x0FFF;
         void AddWeapon(int slot, int modelId, int handBone, bool isSub)
         {
             var path = EquipPath(race, slot, modelId);
@@ -379,6 +505,11 @@ public sealed class ModelResolver
             // Diagnosis hook (VELLICHOR_WEAPON_NATIVE=1): skin the weapon to the joints its own vertices name, the race
             // skeleton's weapon mounts, which GordianXI says the idle and battle clips carry between sheath and hand.
             if (System.Environment.GetEnvironmentVariable("VELLICHOR_WEAPON_NATIVE") == "1") { Add(path); return; }
+            // The main weapon goes in the hand its stance puts it in; the off hand takes whichever socket is left.
+            if (!isSub && DrawnMainHand(skel, BattleAnimPaths(race, unarmed: false, mainModelId: modelId, subModelId: subId) is { Count: > 0 } bp ? bp[0] : null, path) is var h and >= 0)
+                handBone = h;
+            else if (isSub && mainInLeft) handBone = mainHand;
+            if (!isSub) mainInLeft = handBone == subHand;
             // A sheathable weapon goes in twice, on the torso and in the hand; the model shows the sheathed one at rest
             // and the drawn one while engaged (CharacterModel.SetWeaponsDrawn). Jason: weapons "never get
             // unsheathed for combat", because only the sheathed copy existed.

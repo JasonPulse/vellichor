@@ -424,7 +424,7 @@ public partial class Main : Node3D
             // angle the idle hand happens to hold, which in a portrait read as a weapon held upside down.
             bool battleStance = !Render.ModelResolver.SheatheWeapons && (look.Main != 0 || look.Sub != 0);
             if (battleStance)
-                foreach (var bp in resolver.BattleAnimPaths(race, unarmed: false, mainModelId: look.Main))
+                foreach (var bp in resolver.BattleAnimPaths(race, unarmed: false, mainModelId: look.Main, subModelId: look.Sub))
                 { clipDats.Add(System.IO.File.ReadAllBytes(bp)); GD.Print($"[pc] battle stance from {bp}"); }
             var model =Render.CharacterModel.DecodeAssembled(System.IO.File.ReadAllBytes(r.skeleton), partBytes, clipDats.Count > 0 ? clipDats : null, forceBones, forceOffsets, r.offsetsInModelSpace, r.groups);
             if (model is null) { GD.Print("[pc] assembly failed"); return; }

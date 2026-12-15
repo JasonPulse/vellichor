@@ -3428,6 +3428,13 @@ Under the in-game rule, nothing below is checked.
       joint-reference table, ref 127 right and 126 left (ModelDecoder.Skeleton.JointRefs,
       ModelResolver.HandSockets). Offline renders: Mithra katanas in both fists, Taru sword upright in the right
       fist, Hume sword in the right fist with the guard at the hand. Left: Jason's look at a Herald portrait and in game.
+      2026-12-15 (second pass, after Jason: katana still upside down, spears at the feet): checked against retail
+      YouTube footage (a Mithra dragoon fighting Maat, a Hume ninja solo). Two causes. (1) A dual-wielder loaded the
+      one-weapon stance; the dual-wield packs (GordianXI table, Mithra ROM/115/73.. main, 115/61.. off) now load when
+      both hands hold dual-wieldable types, and the Mithra ninja stance changes to the retail ready pose. (2) Some
+      stances hold the main weapon in the LEFT hand: the Mithra polearm stance carries the spear's mount (Info byte 6)
+      onto her left fist. ModelResolver.DrawnMainHand poses the stance and picks the socket the mount sits on; the
+      spear now lies level at the waist with the left hand leading, as in the footage, instead of point-down.
 - [~] Melee reach. Reported by Jason 2026-10-09: he had to walk the character in by hand because the server
       kept answering "out of range". Cause: two copies of the stop distance. The auto-approach already knew
       the server's melee check is tighter than 3.5 yalms and used 2.2; /follow still stopped at 3.5, so
